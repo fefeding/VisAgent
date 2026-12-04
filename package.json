@@ -19,7 +19,9 @@
     "electron:build": "node scripts/electron-build.js",
     "electron:build:win": "node scripts/electron-build.js --platform=win",
     "electron:build:mac": "node scripts/electron-build.js --platform=mac",
-    "electron:build:linux": "node scripts/electron-build.js --platform=linux"
+    "electron:build:linux": "node scripts/electron-build.js --platform=linux",
+    "vscode:build": "pnpm --dir packages/vscode compile",
+    "vscode:test": "pnpm --dir packages/vscode test"
   },
   "dependencies": {
     "@cicctencent/agent-core": "^1.0.87",

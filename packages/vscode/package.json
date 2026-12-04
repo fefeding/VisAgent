@@ -1,0 +1,80 @@
+{
+  "name": "vscode-visagent",
+  "displayName": "VisAgent: Add App Agent to AI Chat",
+  "description": "Attach a local VisAgent app agent to VSCode-family AI chats through a temporary MCP reference.",
+  "version": "0.1.0",
+  "private": true,
+  "publisher": "fefeding",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "AI",
+    "Other"
+  ],
+  "keywords": [
+    "visagent",
+    "gui agent",
+    "computer use",
+    "mcp",
+    "ai chat"
+  ],
+  "main": "./dist/extension.js",
+  "extensionKind": [
+    "ui"
+  ],
+  "activationEvents": [
+    "onStartupFinished",
+    "onCommand:visagent.addAgentToChat",
+    "onCommand:visagent.detachAgentFromChat",
+    "onCommand:visagent.openDashboard"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "visagent.addAgentToChat",
+        "title": "VisAgent: Add App Agent to AI Chat",
+        "icon": "$(hubot)"
+      },
+      {
+        "command": "visagent.detachAgentFromChat",
+        "title": "VisAgent: Detach App Agent from AI Chat"
+      },
+      {
+        "command": "visagent.openDashboard",
+        "title": "VisAgent: Open Dashboard"
+      }
+    ],
+    "configuration": {
+      "title": "VisAgent",
+      "properties": {
+        "visagent.port": {
+          "type": "number",
+          "default": 8787,
+          "description": "Local VisAgent HTTP port."
+        },
+        "visagent.dataDir": {
+          "type": "string",
+          "default": "",
+          "description": "VisAgent data directory. Leave empty to use ~/.visagent or VISAGENT_DATA_DIR."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "node esbuild.js --production",
+    "compile": "node esbuild.js",
+    "watch": "node esbuild.js --watch",
+    "type-check": "tsc --noEmit",
+    "test": "node esbuild.js && node --test test/*.test.js",
+    "package": "vsce package"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.4",
+    "@types/vscode": "^1.105.0",
+    "@vscode/vsce": "^4.0.0",
+    "esbuild": "^0.23.1",
+    "typescript": "^5.9.3"
+  }
+}
