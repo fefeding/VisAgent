@@ -31,6 +31,12 @@ function main() {
     console.log(require(path.join(root, 'package.json')).version);
     return;
   }
+  if (command === 'mcp') {
+    // 把参数交给 stdio MCP server：visagent mcp --call <tool> '{"arg":1}'
+    process.argv.splice(2, 1);
+    require(path.join(root, 'dist/server/mcp-server.js'));
+    return;
+  }
   if (command === 'stop') {
     const pid = readPid();
     if (!pid) { console.log('VisAgent 服务未运行'); return; }
@@ -61,7 +67,7 @@ function main() {
     console.log(`VisAgent 已启动 (PID ${child.pid})，打开 http://127.0.0.1:${port}`);
     return;
   }
-  console.log('用法: visagent start|stop|restart|-v');
+  console.log('用法: visagent start|stop|restart|mcp|-v');
 }
 
 main();

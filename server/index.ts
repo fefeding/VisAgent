@@ -12,6 +12,7 @@ import { workspaceService } from './services/workspace.service';
 import { configService } from './services/config.service';
 import { desktopService } from './services/desktop.service';
 import { aiService } from './services/ai.service';
+import { mcpBridgeService } from './services/mcp-bridge.service';
 import type { AgentEvent } from './types';
 
 const PORT = Number(process.env.VISAGENT_PORT || 8787);
@@ -239,6 +240,37 @@ export function createApp(): express.Express {
     res.json({ ok: true, running: aiService.runningAgentIds, uptime: process.uptime() });
   });
 
+  // ---- MCP 会话桥接：只作用于当前添加的应用 Agent，不接受 agentId 参数 ----
+  app.post('/api/mcp/bind', (req, res) => {
+    try {
+      const info = mcpBridgeService.bind(String(req.body?.agentId || ''));
+      res.json({ ok: true, agent: info });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || String(err) });
+    }
+  });
+
+  app.post('/api/mcp/unbind', (_req, res) => {
+    res.json({ ok: true, detached: mcpBridgeService.unbind() });
+  });
+
+  app.get('/api/mcp/status', (_req, res) => {
+    res.json({ ok: true, agent: mcpBridgeService.status() });
+  });
+
+  app.post('/api/mcp/tool', asyncRoute(async (req, res) => {
+    const name = String(req.body?.name || '');
+    const args = req.body?.arguments && typeof req.body.arguments === 'object' && !Array.isArray(req.body.arguments)
+      ? req.body.arguments
+      : {};
+    try {
+      const result = await mcpBridgeService.callTool(name, args);
+      res.json({ ok: !result.error, ...result });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || String(err) });
+    }
+  }));
+
   // ---- 静态前端（生产） ----
   app.use('/api', (_req, res) => res.status(404).json({ ok: false, error: 'API 不存在' }));
   const publicDir = path.resolve(__dirname, '../public');
@@ -289,6 +321,8 @@ export function startServer(port = PORT): http.Server {
   server.listen(port, HOST, () => {
     const address = server.address();
     const actualPort = typeof address === 'object' && address ? address.port : port;
+    // MCP 只连回环地址；即使 HOST 配成其它网卡，也不把外部地址写进发现文件。
+    mcpBridgeService.setBaseUrl(`http://127.0.0.1:${actualPort}`);
     console.log(`[VisAgent] server listening on http://${HOST}:${actualPort}`);
   });
   return server;
