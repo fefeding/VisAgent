@@ -33,7 +33,7 @@
 1. 列出本地 VisAgent 中已启用的应用 Agent，让你选一个；
 2. 后端只把这一个 Agent 绑定为当前 MCP 通道（工具不接受 `agentId`）；
 3. 把 `[channel] / [mcp] / [bridge] / [tools] / [valid]` 上下文预填到编辑器 AI 对话框，不自动发送；
-4. 外部 AI 用 `agent_tasks_read` 读取该应用的任务执行步骤，用 GUI 工具逐步执行，并用 `agent_task_update` 更新状态。
+4. 外部 AI 用 `agent_tasks_read` 读取该应用的任务执行步骤，用 GUI 工具逐步执行，并用 `agent_task_update` 更新状态；需要中断时用 `agent_stop` 停止当前 AI 操作（不会退出目标应用）。
 
 `[mcp]` 是随对话引用携带的临时 stdio 入口，`[bridge]` 是一次性命令；**扩展不会写入或修改任何 MCP 配置文件**。解除绑定（`VisAgent: Detach App Agent from AI Chat`）或后端重启后引用即失效，需要重新添加到对话。
 

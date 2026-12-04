@@ -324,8 +324,9 @@ async function sendMessage(text: string) {
   runningAgents.value.add(agentId);
   runningAgents.value = new Set(runningAgents.value);
   try {
-    await api.chat(agentId, text);
-    await loadAgentData();
+    const result = await api.chat(agentId, text);
+    if (result?.ok === false) notify(result.error || '运行失败');
+    else await loadAgentData();
     await loadAgents();
   } catch (err: any) { notify(err.message); }
   runningAgents.value.delete(agentId);
@@ -334,7 +335,15 @@ async function sendMessage(text: string) {
 
 async function stopAgent() {
   if (!selectedId.value) return;
-  try { await api.stop(selectedId.value); notify('已请求停止'); } catch (err: any) { notify(err.message); }
+  const agentId = selectedId.value;
+  // 先解除本地运行态：即使后端已经结束或请求失败，用户也不该被卡在「停止」按钮上。
+  runningAgents.value.delete(agentId);
+  runningAgents.value = new Set(runningAgents.value);
+  try {
+    await api.stop(agentId);
+    notify('已请求停止');
+  } catch (err: any) { notify(err.message); }
+  await loadAgents();
 }
 
 async function updateTask(taskId: string, patch: any) {

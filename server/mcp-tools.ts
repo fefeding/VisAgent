@@ -68,6 +68,12 @@ const AGENT_TOOLS: McpToolDef[] = [
     annotations: action,
   },
   {
+    name: 'agent_stop',
+    description: 'Stop the currently running VisAgent AI operation for the attached app agent. This does not close or quit the target application.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: idempotent,
+  },
+  {
     name: 'agent_detach',
     description: 'Detach the app agent from this conversation once the task is finished, so no further tools can operate on it.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },

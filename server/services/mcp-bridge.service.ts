@@ -166,6 +166,12 @@ export class McpBridgeService {
         if (!task) return text(`任务 ${taskId} 不存在`, true);
         return { content: `任务 ${task.id} 已更新为 ${task.status}`, data: { task } };
       }
+      case 'agent_stop': {
+        const stopped = aiService.stop(agentId);
+        return text(stopped
+          ? '已请求停止该应用的 AI 操作 / Stop requested for the attached app agent.'
+          : '当前没有正在运行的 AI 操作 / No AI operation is currently running.');
+      }
       case 'agent_detach': {
         this.unbind();
         return text('已解除应用 Agent 绑定 / App agent detached from this conversation.');

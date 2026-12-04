@@ -233,7 +233,11 @@ export function createApp(): express.Express {
   }));
 
   app.post('/api/agents/:id/stop', (req, res) => {
-    res.json({ ok: aiService.stop(req.params.id) });
+    const agentId = String(req.params.id);
+    const stopped = aiService.stop(agentId);
+    // 即使后端已经没有运行态，也强制广播 run_end，避免 UI 因漏事件一直卡在「运行中」。
+    broadcast({ type: 'run_end', agentId, at: Date.now(), data: { ok: false, cancelled: true, forced: !stopped } });
+    res.json({ ok: stopped, stopped });
   });
 
   app.get('/api/status', (_req, res) => {

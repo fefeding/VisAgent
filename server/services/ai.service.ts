@@ -94,7 +94,6 @@ interface RunRuntime {
   lastSignature: string;
   lastFrame: FrameMeta;
   iterations: number;
-  finished: boolean;
   assistantMessage?: ChatMessage;
   errorMessage?: string;
   errorMessageRef?: ChatMessage;
@@ -141,17 +140,6 @@ export class AIService {
 
   private emit(sink: EventSink, agentId: string, type: AgentEvent['type'], runId: string, data?: Record<string, unknown>): void {
     sink({ type, agentId, runId, at: now(), data });
-  }
-
-  private finish(runtime: RunRuntime, result: { ok: boolean; error?: string; cancelled?: boolean }): void {
-    if (runtime.finished) return;
-    runtime.finished = true;
-    runtime.emit('run_end', {
-      ok: result.ok,
-      ...(result.error ? { error: result.error } : {}),
-      ...(result.cancelled ? { cancelled: true } : {}),
-      iterations: runtime.iterations,
-    });
   }
 
   private registerTools(): void {
@@ -286,6 +274,19 @@ export class AIService {
     this.pendingImages.delete(agentId);
     this.emit(sink, agentId, 'run_start', runId, { text: userText });
 
+    // run_end 必须和 run_start 严格配对：即使配置错误或用户在引擎初始化前停止，也要让 UI 解除运行态。
+    let runEnded = false;
+    const finish = (result: { ok: boolean; error?: string; cancelled?: boolean }): void => {
+      if (runEnded) return;
+      runEnded = true;
+      this.emit(sink, agentId, 'run_end', runId, {
+        ok: result.ok,
+        ...(result.error ? { error: result.error } : {}),
+        ...(result.cancelled ? { cancelled: true } : {}),
+        ...(runtime ? { iterations: runtime.iterations } : {}),
+      });
+    };
+
     let engine: AgentEngine | undefined;
     let runtime: RunRuntime | undefined;
 
@@ -316,7 +317,6 @@ export class AIService {
         lastSignature: '',
         lastFrame: { originX: 0, originY: 0, scale: 1, scope: 'screen' },
         iterations: 0,
-        finished: false,
         emit: (type, data) => this.emit(sink, agentId, type, runId, data),
       };
       this.runtimes.set(agentId, runtime);
@@ -339,21 +339,20 @@ export class AIService {
 
       if (state.aborted) {
         this.cancelRunningTasks(agentId);
-        this.finish(runtime, { ok: false, cancelled: true });
+        finish({ ok: false, cancelled: true });
         return { ok: false, error: '用户已停止', runId };
       }
       if (runtime.errorMessage) {
-        this.finish(runtime, { ok: false, error: runtime.errorMessage });
+        finish({ ok: false, error: runtime.errorMessage });
         return { ok: false, error: runtime.errorMessage, runId };
       }
-      this.finish(runtime, { ok: true });
+      finish({ ok: true });
       return { ok: true, runId };
     } catch (err: any) {
       const message = String(err?.message || err).slice(0, 500);
       if (state.aborted) {
         this.cancelRunningTasks(agentId);
-        runtime?.emit('run_end', { ok: false, cancelled: true });
-        if (runtime) runtime.finished = true;
+        finish({ ok: false, cancelled: true });
         return { ok: false, error: '用户已停止', runId };
       }
       const errorMessage: ChatMessage = {
@@ -365,8 +364,8 @@ export class AIService {
       if (runtime) {
         runtime.errorMessage = message;
         runtime.errorMessageRef = errorMessage;
-        this.finish(runtime, { ok: false, error: message });
       }
+      finish({ ok: false, error: message });
       return { ok: false, error: message, runId };
     } finally {
       this.runtimes.delete(agentId);

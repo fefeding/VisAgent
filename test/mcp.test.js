@@ -17,6 +17,7 @@ test('MCP tools never expose agentId and cover task reading plus GUI control', (
   assert.ok(names.includes('agent_info'));
   assert.ok(names.includes('agent_tasks_read'));
   assert.ok(names.includes('agent_task_update'));
+  assert.ok(names.includes('agent_stop'));
   assert.ok(names.includes('desktop_screenshot'));
   assert.ok(names.includes('desktop_click'));
   for (const tool of MCP_TOOL_DEFINITIONS) {
@@ -39,6 +40,10 @@ test('MCP bridge only operates on the explicitly bound app agent', async () => {
 
   const updated = await mcpBridgeService.callTool('agent_task_update', { taskId, status: 'running', result: '正在执行' });
   assert.equal(updated.data.task.status, 'running');
+
+  const stopped = await mcpBridgeService.callTool('agent_stop', {});
+  assert.equal(Boolean(stopped.error), false);
+  assert.match(stopped.content, /没有正在运行|Stop requested/);
 
   mcpBridgeService.unbind();
   await assert.rejects(
