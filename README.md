@@ -2,13 +2,13 @@
 
 本机多软件 AI 助手。把电脑上的每个软件注册成一个独立的 Agent，每个 Agent 拥有自己的**对话**、**任务队列**和**记忆**；AI 通过系统级 GUI 操作（截图、点击、输入、快捷键、剪贴板）代替用户完成任务。
 
-架构参考了 [fshell](https://github.com/fefeding/ai-cmd) 的本机桌面控制与按服务器隔离的记忆设计，但 VisAgent 是一个独立项目，不依赖 fshell 包。
+架构参考了 [fshell](https://github.com/fefeding/ai-cmd) 的本机桌面控制与按服务器隔离的记忆设计，并复用 `@cicctencent/agent-core` 作为 Agent 循环与工具调度内核；VisAgent 仍是独立项目，不依赖 fshell 运行时包。
 
 ## 功能
 
 - **多应用、强隔离**：软件 A 的对话、任务、流程记忆、事实记忆与软件 B 完全隔离，数据落在 `~/.visagent/agents/<hash>/`。
 - **GUI 工具集**：**按应用窗口最小范围截图**（自动包含重叠的子界面/对话框，而非整屏）、点击、输入、按键、滚动、剪贴板读写、全选复制、聚焦应用、等待。可在 Agent 上配置「窗口标题关键词」精确匹配主窗口与子界面；截图图片坐标由工具自动换算到桌面坐标，仅在需要任务栏/系统对话框时用 `fullScreen=true`。
-- **AI 自主执行**：OpenAI 兼容 function-calling 循环，最多 40 轮迭代；每个工具调用串行执行，避免 GUI 竞态。
+- **AI 自主执行**：基于 `@cicctencent/agent-core` 的 AgentEngine / ToolRegistry / ContextManager，OpenAI 兼容模型，默认最多 40 轮迭代；GUI 工具串行执行，避免竞态。
 - **任务面板**：AI 可以用 `task_create` / `task_update` 创建和更新任务，用户也能手动干预。
 - **记忆面板**：AI 摸索出可复用路径时自动用 `memory_remember_workflow` 保存，下次直接复用；用户可手动添加/删除流程和事实。
 - **桌面预览**：实时预览当前 Agent 的应用窗口（同 AI 截图范围）；默认只读，点击画面进入手动控制（键鼠注入），Esc 退出。
@@ -26,7 +26,27 @@
 默认用 Agent 的「前台聚焦目标」作为窗口标题关键词，在可见窗口中匹配；匹配到的主窗口加上中心落在其外扩 120px 范围内的重叠子窗口（对话框/弹出层）构成最小包围盒。若应用没有可见窗口（如纯命令行程序）则自动回退到全屏。多个主窗口或标题不相关的子界面，可在 Agent 编辑框里填写「窗口标题关键词」（逗号分隔），例如 `微信,文件传输助手`。AI 也可以调用 `desktop_list_windows` 查看当前所有窗口标题和坐标。
 - **本地 API + WebSocket**：所有能力通过 REST API 暴露，事件通过 WS 推送，方便接入其它客户端。
 
+## AI 编辑器接入（VSCode 插件 + 临时 MCP）
+
+`packages/vscode` 提供 VSCode 兼容宿主扩展（VSCode / CodeBuddy / Cursor / Trae / Windsurf / Kiro / Qoder / Cline / Continue）。命令 `VisAgent: Add App Agent to AI Chat` 会：
+
+1. 列出本地 VisAgent 中已启用的应用 Agent，让你选一个；
+2. 后端只把这一个 Agent 绑定为当前 MCP 通道（工具不接受 `agentId`）；
+3. 把 `[channel] / [mcp] / [bridge] / [tools] / [valid]` 上下文预填到编辑器 AI 对话框，不自动发送；
+4. 外部 AI 用 `agent_tasks_read` 读取该应用的任务执行步骤，用 GUI 工具逐步执行，并用 `agent_task_update` 更新状态。
+
+`[mcp]` 是随对话引用携带的临时 stdio 入口，`[bridge]` 是一次性命令；**扩展不会写入或修改任何 MCP 配置文件**。解除绑定（`VisAgent: Detach App Agent from AI Chat`）或后端重启后引用即失效，需要重新添加到对话。
+
+构建扩展：
+
+```bash
+pnpm --dir packages/vscode compile
+pnpm --dir packages/vscode test
+```
+
 ## 快速开始
+
+需要 Node.js `>=22.17.0`（`@cicctencent/agent-core` 要求）。
 
 ```bash
 cd /Users/jiamao/project/ycnull/VisAgent
@@ -99,6 +119,7 @@ pnpm electron:build -- --platform=all
 ├── config.json                 # AI 与桌面配置
 ├── agents.json                 # 应用 Agent 注册信息
 ├── server.pid                  # CLI 后台启动的 PID
+├── mcp-session.json            # 仅含 MCP 回环地址；绑定时写入、解除时删除
 └── agents/<sha256 前 20 位>/
     ├── conversation.json       # 该应用独立对话
     ├── tasks.json              # 该应用独立任务队列
@@ -112,11 +133,15 @@ server/
 ├── index.ts                    # Express REST + WebSocket 入口
 ├── types.ts                    # 共享类型
 ├── tools.ts                    # GUI / 任务 / 记忆工具定义（唯一来源）
+├── gui-tool-schemas.ts         # GUI 工具纯 schema（MCP 与内置 Agent 共用）
+├── mcp-tools.ts                # MCP 对外工具定义
+├── mcp-server.ts               # 零依赖 stdio MCP server（支持 --call）
 ├── services/
 │   ├── agent-registry.ts       # 应用 Agent 注册
 │   ├── workspace.service.ts    # 每 Agent 的对话/任务/记忆落盘
 │   ├── desktop.service.ts      # nut-js 抓屏/键鼠 + 应用聚焦
-│   ├── ai.service.ts           # Agent 循环（function calling）
+│   ├── ai.service.ts           # agent-core AgentEngine 接入
+│   ├── mcp-bridge.service.ts   # 单 Agent 内存绑定 + 工具转发
 │   └── config.service.ts       # 配置
 src/
 ├── App.vue                     # UI 主壳
@@ -125,6 +150,11 @@ src/
 electron/
 ├── main.js                     # Electron 主进程：内嵌后端 + 窗口
 └── preload.js                  # 最小 contextBridge API
+packages/vscode/
+├── src/extension.ts            # 命令注册 + 绑定 + 打开 AI 对话
+├── src/chat-bridge.ts          # 多宿主对话框注入
+├── src/reference.ts            # 临时 MCP 引用生成
+└── dist/mcp.js                 # 随引用携带的打包 MCP server
 scripts/
 ├── electron-dev.js             # 开发启动：Vite + 后端 + Electron
 └── electron-build.js           # 打包：原生模块重编 + electron-builder
@@ -132,7 +162,8 @@ scripts/
 
 ## 安全与隐私
 
-- 服务默认只监听 `127.0.0.1`，不对外暴露。
+- 服务默认只监听 `127.0.0.1`，不对外暴露；MCP 只接受回环 HTTP，并拒绝非回环发现地址。
+- MCP 工具不接受 `agentId`，只能操作用户显式添加的那一个应用 Agent；引用携带的 MCP 入口不写入任何全局/工作区配置。
 - 关闭「允许 AI 注入键鼠」后，AI 只能截图和读剪贴板，无法操作系统。
 - 所有操作在本机完成；截图和对话内容只会发往你在设置中配置的 OpenAI 兼容 API。
 - 在系统提示词中明确禁止删除用户文件、提交代码和执行不可逆操作，但**模型输出不可完全预测**，涉及资金/删除等场景请保持人工监督。
