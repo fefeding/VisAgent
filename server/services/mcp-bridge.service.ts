@@ -166,6 +166,32 @@ export class McpBridgeService {
         if (!task) return text(`任务 ${taskId} 不存在`, true);
         return { content: `任务 ${task.id} 已更新为 ${task.status}`, data: { task } };
       }
+      case 'agent_run_task': {
+        const task = String(args?.task || '').trim();
+        if (!task) return text('Invalid arguments: "task" must be a non-empty string.', true);
+        let finalText = '';
+        const result = await aiService.run(agentId, task, (event) => {
+          if (event.type !== 'message') return;
+          const message = event.data?.message as { role?: string; content?: unknown } | undefined;
+          if (message?.role !== 'assistant') return;
+          const content = message.content;
+          if (typeof content === 'string') finalText = content;
+          else if (Array.isArray(content)) {
+            finalText = content.map((part: any) => part?.type === 'text' ? String(part.text || '') : '').join('');
+          }
+        });
+        if (!result.ok) {
+          return {
+            content: `任务执行失败：${result.error || '未知错误'}`,
+            ...(result.runId ? { data: { ok: false, runId: result.runId } } : {}),
+            error: true,
+          };
+        }
+        return {
+          content: finalText || '任务已执行，但 VisAgent 未返回文本总结。',
+          data: { ok: true, runId: result.runId, final: finalText },
+        };
+      }
       case 'agent_stop': {
         const stopped = aiService.stop(agentId);
         return text(stopped

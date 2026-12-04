@@ -44,6 +44,33 @@ pnpm --dir packages/vscode compile
 pnpm --dir packages/vscode test
 ```
 
+## 给其它 Agent 通过 MCP 调用
+
+VisAgent 的 MCP server 是通用 stdio 入口，不依赖 VSCode 扩展。先启动服务并创建/配置好应用 Agent，然后生成一份临时引用：
+
+```bash
+node bin/visagent.js mcp-config --agent "微信"   # 也可用 Agent id
+```
+
+输出包含：
+
+```text
+[channel] agent=... name=...
+[mcp] {"type":"stdio","command":"...","args":[...],"env":{...}}
+[bridge] ... --call agent_run_task '{"task":"..."}'
+[tools] agent_info agent_tasks_read agent_run_task agent_task_update agent_stop agent_detach desktop_screenshot ...
+[valid] ...
+```
+
+把 `[mcp]` 交给其它 AI Agent 作为临时 stdio MCP 入口，或使用 `[bridge]` 做一次性调用。VisAgent **不会写入或修改任何 MCP 配置文件**；服务重启或端口变化后重新运行 `mcp-config`。
+
+其它 Agent 可以直接调用：
+
+- `agent_run_task`：把完整任务交给该应用 Agent 的 VisAgent AI 循环执行，并返回最终报告；需要中断时调用 `agent_stop`。
+- `agent_tasks_read` / `agent_task_update`：读取任务执行步骤并更新状态。
+- `desktop_screenshot` / `desktop_click` / `desktop_type` / `desktop_key` / `desktop_paste` 等：由外部 Agent 自己逐步操作 GUI。
+- `agent_detach`：用完解除绑定，引用立即失效。
+
 ## 快速开始
 
 需要 Node.js `>=22.17.0`（`@cicctencent/agent-core` 要求）。

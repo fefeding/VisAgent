@@ -68,6 +68,19 @@ const AGENT_TOOLS: McpToolDef[] = [
     annotations: action,
   },
   {
+    name: 'agent_run_task',
+    description: 'Delegate a complete task to the attached VisAgent app agent. VisAgent runs its own AI loop with GUI tools and returns the final report. Use this when the user wants VisAgent to finish the work instead of driving individual GUI tools from this conversation. Does not launch apps unless the task explicitly requires it.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        task: { type: 'string', description: 'The task description to hand over to the VisAgent app agent.' },
+      },
+      required: ['task'],
+      additionalProperties: false,
+    },
+    annotations: action,
+  },
+  {
     name: 'agent_stop',
     description: 'Stop the currently running VisAgent AI operation for the attached app agent. This does not close or quit the target application.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },

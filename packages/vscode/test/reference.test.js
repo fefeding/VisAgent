@@ -15,7 +15,7 @@ test('carried MCP reference is temporary and bound to the selected app agent', (
   assert.match(reference, /\[channel\] agent=agent-1 name=微信 type=IM/);
   assert.match(reference, /\[mcp\] \{"type":"stdio"/);
   assert.match(reference, /"VISAGENT_DATA_DIR"/);
-  assert.match(reference, /\[bridge\].*--call agent_tasks_read/);
+  assert.match(reference, /\[bridge\].*--call agent_run_task/);
   assert.match(reference, /\[tools\] agent_tasks_read agent_task_update desktop_screenshot/);
   assert.match(reference, /不写入或修改任何 MCP 配置文件/);
   assert.doesNotMatch(reference, /agentId=/);

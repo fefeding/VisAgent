@@ -10,6 +10,7 @@ process.env.VISAGENT_DATA_DIR = dataDir;
 
 const { agentRegistry } = require(path.join(root, 'dist/server/services/agent-registry.js'));
 const { mcpBridgeService } = require(path.join(root, 'dist/server/services/mcp-bridge.service.js'));
+const { aiService } = require(path.join(root, 'dist/server/services/ai.service.js'));
 const { MCP_TOOL_DEFINITIONS } = require(path.join(root, 'dist/server/mcp-tools.js'));
 
 test('MCP tools never expose agentId and cover task reading plus GUI control', () => {
@@ -17,6 +18,7 @@ test('MCP tools never expose agentId and cover task reading plus GUI control', (
   assert.ok(names.includes('agent_info'));
   assert.ok(names.includes('agent_tasks_read'));
   assert.ok(names.includes('agent_task_update'));
+  assert.ok(names.includes('agent_run_task'));
   assert.ok(names.includes('agent_stop'));
   assert.ok(names.includes('desktop_screenshot'));
   assert.ok(names.includes('desktop_click'));
@@ -40,6 +42,20 @@ test('MCP bridge only operates on the explicitly bound app agent', async () => {
 
   const updated = await mcpBridgeService.callTool('agent_task_update', { taskId, status: 'running', result: '正在执行' });
   assert.equal(updated.data.task.status, 'running');
+
+  const originalRun = aiService.run;
+  aiService.run = async (_agentId, task, sink) => {
+    assert.equal(task, '完成整个任务');
+    sink({ type: 'message', data: { message: { role: 'assistant', content: '任务完成。' } } });
+    return { ok: true, runId: 'mock-run' };
+  };
+  try {
+    const delegated = await mcpBridgeService.callTool('agent_run_task', { task: '完成整个任务' });
+    assert.match(delegated.content, /任务完成/);
+    assert.equal(delegated.data.ok, true);
+  } finally {
+    aiService.run = originalRun;
+  }
 
   const stopped = await mcpBridgeService.callTool('agent_stop', {});
   assert.equal(Boolean(stopped.error), false);

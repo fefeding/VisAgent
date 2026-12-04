@@ -23,6 +23,8 @@ const LEGACY_VERSIONS = ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25']
 const PROTOCOL_VERSIONS = [...LEGACY_VERSIONS, MODERN_VERSION];
 const PROTOCOL_META_KEY = 'io.modelcontextprotocol/protocolVersion';
 const REQUEST_TIMEOUT_MS = 15000;
+/** agent_run_task 会等待 VisAgent 完整的 AI 工具循环，单独放宽超时。 */
+const TASK_TIMEOUT_MS = 300000;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 
 const NO_BINDING =
@@ -34,7 +36,8 @@ const INSTRUCTIONS =
   'VisAgent 只操作用户显式添加到对话的那一个应用 Agent。' +
   'There is no agentId parameter: you cannot reach any other app. ' +
   'Start with agent_info to learn which app is attached, then agent_tasks_read to read its task queue and ordered execution steps. ' +
-  'Use agent_task_update to mark steps/tasks done or failed as you execute them. ' +
+  'Use agent_run_task to delegate a complete task to VisAgent’s own AI loop and get its final report; do not mix manual GUI tools into the same task. ' +
+  'Use agent_task_update to mark steps/tasks done or failed as you execute them yourself. ' +
   'Use desktop_screenshot first for GUI work; coordinates in its image can be passed directly to desktop_click. ' +
   'Prefer desktop_copy_text / desktop_read_clipboard over OCR for reading text, and desktop_paste for long text. ' +
   'desktop_focus can bring the attached app to the foreground. ' +
@@ -109,7 +112,9 @@ function post(pathname: string, body: unknown, timeoutMs: number): Promise<any> 
             reject(new Error(`VisAgent 服务返回了无法解析的响应 (HTTP ${res.statusCode})`));
             return;
           }
-          if (json?.ok === false) {
+          // 工具业务失败会带 content，应作为 MCP tool result 返回（由 isError 标记），
+          // 只有路由级失败（没有 content）才升级为 transport error。
+          if (json?.ok === false && typeof json?.content !== 'string') {
             reject(new Error(String(json.error || 'VisAgent service error')));
             return;
           }
@@ -176,7 +181,11 @@ async function dispatch(params: any): Promise<ToolResult> {
   const rawArgs = params?.arguments;
   const args = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? rawArgs : {};
   try {
-    const result = await post('/api/mcp/tool', { name, arguments: args }, REQUEST_TIMEOUT_MS);
+    const result = await post(
+      '/api/mcp/tool',
+      { name, arguments: args },
+      name === 'agent_run_task' ? TASK_TIMEOUT_MS : REQUEST_TIMEOUT_MS
+    );
     const body = String(result?.content || '');
     const images: ImageContent[] = [];
     const notes: string[] = [];

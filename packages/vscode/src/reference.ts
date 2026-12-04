@@ -17,8 +17,8 @@ export interface BridgeContext {
 const quote = (value: string): string => JSON.stringify(value);
 
 export function buildChatReference(agent: AttachedAgentInfo, bridge: BridgeContext): string {
-  const sampleTool = 'agent_tasks_read';
-  const sampleArgs = quote('{}');
+  const sampleTool = 'agent_run_task';
+  const sampleArgs = quote(JSON.stringify({ task: '在这里填写任务描述' }));
   const envPrefix = Object.entries(bridge.env)
     .map(([key, value]) => `${key}=${quote(value)}`)
     .join(' ');
@@ -48,7 +48,7 @@ export function buildChatReference(agent: AttachedAgentInfo, bridge: BridgeConte
 
 export function buildChatPrompt(agent: AttachedAgentInfo, reference: string, chinese: boolean): string {
   const intro = chinese
-    ? `[VisAgent] 已添加应用「${agent.name}」。请先读取下方通道信息中的任务执行步骤（agent_tasks_read），由你识别并逐步执行；执行后用 agent_task_update 更新任务状态。需要看屏幕时先 desktop_screenshot。不要修改任何 MCP 配置，也不要手写 HTTP 请求。\n\n`
-    : `[VisAgent] App "${agent.name}" is attached. Read its task execution steps with agent_tasks_read first, identify and execute them step by step, then update task status with agent_task_update. Use desktop_screenshot before GUI actions. Do not modify any MCP config or hand-write HTTP requests.\n\n`;
+    ? `[VisAgent] 已添加应用「${agent.name}」。可以直接用 agent_run_task 把完整任务交给 VisAgent 执行并取回结果；也可以先用 agent_tasks_read 读取任务执行步骤，自己用 GUI 工具逐步执行，再用 agent_task_update 更新状态。需要看屏幕时先 desktop_screenshot。不要修改任何 MCP 配置，也不要手写 HTTP 请求。\n\n`
+    : `[VisAgent] App "${agent.name}" is attached. Use agent_run_task to delegate a complete task to VisAgent and get its report, or read the task steps with agent_tasks_read and drive the GUI tools yourself, then update status with agent_task_update. Use desktop_screenshot before GUI actions. Do not modify any MCP config or hand-write HTTP requests.\n\n`;
   return intro + reference;
 }
