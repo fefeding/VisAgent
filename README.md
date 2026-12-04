@@ -1,0 +1,138 @@
+# VisAgent
+
+本机多软件 AI 助手。把电脑上的每个软件注册成一个独立的 Agent，每个 Agent 拥有自己的**对话**、**任务队列**和**记忆**；AI 通过系统级 GUI 操作（截图、点击、输入、快捷键、剪贴板）代替用户完成任务。
+
+架构参考了 [fshell](https://github.com/fefeding/ai-cmd) 的本机桌面控制与按服务器隔离的记忆设计，但 VisAgent 是一个独立项目，不依赖 fshell 包。
+
+## 功能
+
+- **多应用、强隔离**：软件 A 的对话、任务、流程记忆、事实记忆与软件 B 完全隔离，数据落在 `~/.visagent/agents/<hash>/`。
+- **GUI 工具集**：**按应用窗口最小范围截图**（自动包含重叠的子界面/对话框，而非整屏）、点击、输入、按键、滚动、剪贴板读写、全选复制、聚焦应用、等待。可在 Agent 上配置「窗口标题关键词」精确匹配主窗口与子界面；截图图片坐标由工具自动换算到桌面坐标，仅在需要任务栏/系统对话框时用 `fullScreen=true`。
+- **AI 自主执行**：OpenAI 兼容 function-calling 循环，最多 40 轮迭代；每个工具调用串行执行，避免 GUI 竞态。
+- **任务面板**：AI 可以用 `task_create` / `task_update` 创建和更新任务，用户也能手动干预。
+- **记忆面板**：AI 摸索出可复用路径时自动用 `memory_remember_workflow` 保存，下次直接复用；用户可手动添加/删除流程和事实。
+- **桌面预览**：实时预览当前 Agent 的应用窗口（同 AI 截图范围）；默认只读，点击画面进入手动控制（键鼠注入），Esc 退出。
+
+### 应用启动与选择
+
+新建/编辑 Agent 时可以：
+
+- **从当前已打开的应用选择**：弹窗里点「刷新」，选择窗口后会自动填入聚焦目标和窗口标题关键词，截图范围立即锁定为该应用。
+- **指定启动路径**：填写可执行文件或 `.app` 包路径（如 `/Applications/WeChat.app`），可选勾选「每次对话前自动启动并聚焦」。也可在 Agent 行点击「启动应用」手动拉起；AI 还能调用 `desktop_launch_app` 工具。
+- 编辑入口：左侧每个 Agent 行的 ✎ 按钮，或顶部「编辑」按钮。弹窗可滚动，字段较多时不会看不到保存按钮。
+
+### 窗口截图范围如何确定
+
+默认用 Agent 的「前台聚焦目标」作为窗口标题关键词，在可见窗口中匹配；匹配到的主窗口加上中心落在其外扩 120px 范围内的重叠子窗口（对话框/弹出层）构成最小包围盒。若应用没有可见窗口（如纯命令行程序）则自动回退到全屏。多个主窗口或标题不相关的子界面，可在 Agent 编辑框里填写「窗口标题关键词」（逗号分隔），例如 `微信,文件传输助手`。AI 也可以调用 `desktop_list_windows` 查看当前所有窗口标题和坐标。
+- **本地 API + WebSocket**：所有能力通过 REST API 暴露，事件通过 WS 推送，方便接入其它客户端。
+
+## 快速开始
+
+```bash
+cd /Users/jiamao/project/ycnull/VisAgent
+pnpm install
+pnpm dev
+```
+
+开发模式同时启动后端（端口 8787）和前端（端口 5173），浏览器打开 http://127.0.0.1:5173。
+
+生产模式：
+
+```bash
+pnpm build
+pnpm start
+```
+
+然后打开 http://127.0.0.1:8787。也可以用 CLI：
+
+```bash
+node bin/visagent.js start   # 后台启动
+node bin/visagent.js stop
+node bin/visagent.js restart
+```
+
+## 桌面客户端（Electron）
+
+VisAgent 可以编译成 macOS / Windows / Linux 桌面客户端。客户端在主进程内直接启动后端服务（随机 loopback 端口），BrowserWindow 加载同源地址，REST / WebSocket / 截图预览全部原生可用。
+
+开发调试客户端（会同时启动 Vite + 后端 + Electron）：
+
+```bash
+pnpm install
+pnpm electron:dev
+```
+
+编译安装包（输出在 `release/`）：
+
+```bash
+pnpm electron:build          # 当前平台
+pnpm electron:build:mac      # macOS dmg + zip (x64/arm64)
+pnpm electron:build:win      # Windows nsis x64
+pnpm electron:build:linux    # Linux AppImage x64
+pnpm electron:build -- --platform=all
+```
+
+构建脚本会先跑 `pnpm build`，再用 `@electron/rebuild` 将 `@nut-tree-fork/nut-js` 原生模块按 Electron ABI 重编，最后调用 electron-builder。本地构建默认使用 npmmirror 镜像；CI 自动切回官方源。
+
+**权限注意**：客户端首次运行需要给 VisAgent 授予「屏幕录制」和「辅助功能」权限（macOS 在「系统设置 → 隐私与安全性」）。手动控制桌面时客户端会自动最小化自身窗口，避免抓屏递归镜像；按 `Esc` 退出控制并恢复窗口。ad-hoc 签名的 macOS 包首次打开如被 Gatekeeper 拦截，可执行 `xattr -cr /Applications/VisAgent.app`。
+
+## 配置
+
+打开 Web UI 的「设置」页，填写 OpenAI 兼容的 Base URL、API Key、模型名。配置保存在 `~/.visagent/config.json`。
+
+环境变量：
+
+| 变量 | 说明 | 默认值 |
+| --- | --- | --- |
+| `VISAGENT_PORT` | 后端端口 | `8787` |
+| `VISAGENT_HOST` | 监听地址 | `127.0.0.1` |
+| `VISAGENT_DATA_DIR` | 数据目录 | `~/.visagent` |
+
+### macOS 权限
+
+首次使用必须给运行服务的终端 / Node 授予「屏幕录制」和「辅助功能」权限。VisAgent **只查询权限状态，不主动弹授权窗口**；可在「桌面预览 → 检查权限」打开对应系统设置面板。不要用 `sudo` 运行，root 进程下屏幕录制无法稳定工作。
+
+## 数据目录
+
+```
+~/.visagent/
+├── config.json                 # AI 与桌面配置
+├── agents.json                 # 应用 Agent 注册信息
+├── server.pid                  # CLI 后台启动的 PID
+└── agents/<sha256 前 20 位>/
+    ├── conversation.json       # 该应用独立对话
+    ├── tasks.json              # 该应用独立任务队列
+    └── memory.json             # 该应用独立记忆（流程 + 事实）
+```
+
+## 项目结构
+
+```
+server/
+├── index.ts                    # Express REST + WebSocket 入口
+├── types.ts                    # 共享类型
+├── tools.ts                    # GUI / 任务 / 记忆工具定义（唯一来源）
+├── services/
+│   ├── agent-registry.ts       # 应用 Agent 注册
+│   ├── workspace.service.ts    # 每 Agent 的对话/任务/记忆落盘
+│   ├── desktop.service.ts      # nut-js 抓屏/键鼠 + 应用聚焦
+│   ├── ai.service.ts           # Agent 循环（function calling）
+│   └── config.service.ts       # 配置
+src/
+├── App.vue                     # UI 主壳
+├── api.ts                      # REST / WS 客户端
+└── components/                 # 侧栏、对话、任务、记忆、桌面预览、设置
+electron/
+├── main.js                     # Electron 主进程：内嵌后端 + 窗口
+└── preload.js                  # 最小 contextBridge API
+scripts/
+├── electron-dev.js             # 开发启动：Vite + 后端 + Electron
+└── electron-build.js           # 打包：原生模块重编 + electron-builder
+```
+
+## 安全与隐私
+
+- 服务默认只监听 `127.0.0.1`，不对外暴露。
+- 关闭「允许 AI 注入键鼠」后，AI 只能截图和读剪贴板，无法操作系统。
+- 所有操作在本机完成；截图和对话内容只会发往你在设置中配置的 OpenAI 兼容 API。
+- 在系统提示词中明确禁止删除用户文件、提交代码和执行不可逆操作，但**模型输出不可完全预测**，涉及资金/删除等场景请保持人工监督。

@@ -1,0 +1,8 @@
+packages:
+  - '.'
+
+onlyBuiltDependencies:
+  - '@nut-tree-fork/nut-js'
+  - esbuild
+  - electron
+  - electron-winstaller

@@ -1,0 +1,56 @@
+{
+  "appId": "com.visagent.app",
+  "productName": "VisAgent",
+  "copyright": "Copyright © 2026",
+  "directories": {
+    "output": "release"
+  },
+  "files": [
+    "electron/**/*",
+    "dist/**/*",
+    "public/*",
+    "server.js",
+    "package.json"
+  ],
+  "mac": {
+    "category": "public.app-category.productivity",
+    "target": [
+      { "target": "dmg", "arch": ["x64", "arm64"] },
+      { "target": "zip", "arch": ["x64", "arm64"] }
+    ],
+    "icon": "public/favicon.icns",
+    "hardenedRuntime": true,
+    "gatekeeperAssess": false,
+    "identity": null,
+    "entitlements": "build/entitlements.mac.plist",
+    "entitlementsInherit": "build/entitlements.mac.plist",
+    "extendInfo": {
+      "NSLocalNetworkUsageDescription": "VisAgent needs screen recording and accessibility access to operate local applications."
+    }
+  },
+  "win": {
+    "target": [
+      { "target": "nsis", "arch": ["x64"] }
+    ],
+    "icon": "public/favicon.ico"
+  },
+  "linux": {
+    "target": [
+      { "target": "AppImage", "arch": ["x64"] }
+    ],
+    "category": "Utility",
+    "icon": "public/favicon.png",
+    "executableName": "VisAgent"
+  },
+  "nsis": {
+    "oneClick": false,
+    "allowToChangeInstallationDirectory": true
+  },
+  "asar": true,
+  "asarUnpack": [
+    "**/*.node",
+    "**/node_modules/@nut-tree-fork/**/*",
+    "**/node_modules/.pnpm/@nut-tree-fork+*/**/*"
+  ],
+  "npmRebuild": false
+}
