@@ -4,7 +4,6 @@
  */
 import axios from 'axios';
 import * as crypto from 'crypto';
-import { desktopService } from './desktop.service';
 import { configService } from './config.service';
 import { workspaceService } from './workspace.service';
 import { agentRegistry } from './agent-registry';
@@ -17,10 +16,6 @@ function id(): string {
 
 function now(): number {
   return Date.now();
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /**
@@ -122,17 +117,7 @@ export class AIService {
       // 构建上下文：system + 历史 + 本应用记忆/任务
       // liveMessages 持有本轮完整截图（发给模型），落盘时用 stripImages 去掉 base64，避免对话文件膨胀。
       const conversation = workspaceService.getConversation(agentId);
-      // 可选：运行前自动拉起应用并聚焦
-      if ((agent as any).autoLaunch && (agent as any).launchPath) {
-        const launched = await desktopService.launchApp((agent as any).launchPath);
-        this.emit(sink, agentId, 'tool_result', runId, { name: 'desktop_launch_app', result: { content: launched.detail, error: !launched.ok } });
-        await sleep(800);
-      }
-      const focus = await desktopService.focusAgent(agent);
-      if (!focus.ok) {
-        this.emit(sink, agentId, 'tool_result', runId, { name: 'desktop_focus', result: { content: focus.detail, error: true } });
-      }
-
+      // 不在这里自动启动或聚焦应用：必须由用户点「启动应用」或 AI 显式调用 desktop_focus
       const summary = conversation.summary;
       const liveMessages: ChatMessage[] = trimMessageGroups(conversation.messages, 100);
       const context = this.buildContext(agent, summary, liveMessages, config.ai.vision);

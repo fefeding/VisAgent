@@ -136,10 +136,7 @@
         <div class="field">
           <label>应用启动路径（可选）</label>
           <input v-model="agentForm.launchPath" placeholder="例如：/Applications/WeChat.app 或 C:\\Program Files\\App\\app.exe" />
-          <label class="toggle" style="margin-top: 8px">
-            <input v-model="agentForm.autoLaunch" type="checkbox" /> 每次对话前自动启动并聚焦该应用
-          </label>
-          <div class="field-hint">不填则只操作已打开的应用；应用未启动时 AI 会提示需要手动打开。</div>
+          <div class="field-hint">仅在你点击顶部「启动应用」时拉起，对话不会自动启动。不填则只操作已打开的应用。</div>
         </div>
         <div class="modal-actions">
           <button class="btn" @click="showAgentModal = showEditModal = false">取消</button>
@@ -177,7 +174,7 @@ const running = computed(() => runningAgents.value.has(selectedId.value));
 const showAgentModal = ref(false);
 const showEditModal = ref(false);
 const toast = ref('');
-const agentForm = reactive({ name: '', emoji: '🖥️', category: '', description: '', focusTarget: '', focusMatch: 'name', windowTitles: '', launchPath: '', autoLaunch: false });
+const agentForm = reactive({ name: '', emoji: '🖥️', category: '', description: '', focusTarget: '', focusMatch: 'name', windowTitles: '', launchPath: '' });
 const openApps = ref<any[]>([]);
 const selectedOpenApp = ref('');
 watch(selectedOpenApp, (title) => {
@@ -254,7 +251,7 @@ async function loadOpenApps() {
 }
 
 function openCreateModal() {
-  Object.assign(agentForm, { name: '', emoji: '🖥️', category: '', description: '', focusTarget: '', focusMatch: 'name', windowTitles: '', launchPath: '', autoLaunch: false });
+  Object.assign(agentForm, { name: '', emoji: '🖥️', category: '', description: '', focusTarget: '', focusMatch: 'name', windowTitles: '', launchPath: '' });
   selectedOpenApp.value = '';
   void loadOpenApps();
   showAgentModal.value = true;
@@ -275,7 +272,6 @@ function editAgentById(id: string) {
     focusMatch: agent.focus?.match || 'name',
     windowTitles: (agent.captureWindowTitles || []).join(', '),
     launchPath: agent.launchPath || '',
-    autoLaunch: Boolean(agent.autoLaunch),
   });
   showEditModal.value = true;
 }
@@ -293,14 +289,13 @@ async function saveAgent() {
     focus: agentForm.focusTarget ? { target: agentForm.focusTarget, match: agentForm.focusMatch } : undefined,
     captureWindowTitles: agentForm.windowTitles.split(/[,，]/).map((s) => s.trim()).filter(Boolean),
     launchPath: agentForm.launchPath.trim() || undefined,
-    autoLaunch: Boolean(agentForm.autoLaunch),
   };
   try {
     if (showEditModal.value && selectedId.value) await api.updateAgent(selectedId.value, payload);
     else await api.createAgent(payload);
     showAgentModal.value = false;
     showEditModal.value = false;
-    Object.assign(agentForm, { name: '', emoji: '🖥️', category: '', description: '', focusTarget: '', focusMatch: 'name', windowTitles: '', launchPath: '', autoLaunch: false });
+    Object.assign(agentForm, { name: '', emoji: '🖥️', category: '', description: '', focusTarget: '', focusMatch: 'name', windowTitles: '', launchPath: '' });
     await loadAgents();
   } catch (err: any) { notify(err.message); }
 }

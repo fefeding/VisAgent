@@ -55,10 +55,8 @@ export interface AppAgent {
   };
   /** 自定义窗口标题关键词（主窗口 + 子界面），用于最小范围截图；留空则用 focus.target */
   captureWindowTitles?: string[];
-  /** 应用启动路径（可执行文件 / .app / 快捷方式），AI 运行前可自动拉起 */
+  /** 应用启动路径（可执行文件 / .app / 快捷方式），仅用户主动点击「启动应用」时使用 */
   launchPath?: string;
-  /** 运行对话前是否自动启动应用（需配置 launchPath） */
-  autoLaunch?: boolean;
   /** agent 是否启用（停用后不能再启动对话） */
   enabled: boolean;
   createdAt: number;

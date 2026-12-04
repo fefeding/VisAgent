@@ -258,7 +258,7 @@ export function buildTools(): ToolDefinition[] {
     },
     {
       name: 'desktop_launch_app',
-      description: 'Launch an application by absolute path / .app bundle / command. Use when the target app is not running. A path can be configured on the agent for automatic launch.',
+      description: 'Launch an application by absolute path / .app bundle / command. Use when the target app is not running; the agent may have a configured launchPath. Only call this when the user asks to start the app or the task clearly requires it.',
       parameters: {
         type: 'object',
         properties: { path: { type: 'string' } },

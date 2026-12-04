@@ -43,7 +43,6 @@ export class AgentRegistry {
         ? input.captureWindowTitles.map((s) => String(s)).filter(Boolean).slice(0, 20)
         : undefined,
       launchPath: input.launchPath ? String(input.launchPath).trim() : undefined,
-      autoLaunch: Boolean(input.autoLaunch),
       enabled: input.enabled !== false,
       createdAt: now,
       updatedAt: now,
