@@ -8,12 +8,12 @@ importers:
 
   .:
     dependencies:
+      '@cicctencent/agent-core':
+        specifier: ^1.0.87
+        version: 1.0.87
       '@nut-tree-fork/nut-js':
         specifier: 4.2.6
         version: 4.2.6
-      axios:
-        specifier: ^1.21.1
-        version: 1.22.0
       dotenv:
         specifier: ^17.4.2
         version: 17.4.2
@@ -85,6 +85,10 @@ packages:
   '@babel/types@7.29.17':
     resolution: {integrity: sha512-kzo3lZUbI0gARA4QvhmOTH/aws2SrZ880ECQRIjPPSrdfBM0bZCkj1U7UN2fB0GNeXayqCiLVXa2+1jAhn377Q==}
     engines: {node: '>=6.9.0'}
+
+  '@cicctencent/agent-core@1.0.87':
+    resolution: {integrity: sha512-eNkxP51VxrdcRfV78/EMfsHLnO4BLgihW9tEYWjizvVnptzQbL7pv1UZ2WwKokz/ynnY9FHlwspiyUTs/z5QvQ==}
+    engines: {node: '>=22.17.0'}
 
   '@electron/asar@3.4.1':
     resolution: {integrity: sha512-i4/rNPRS84t0vSRa2HorerGRXWyF4vThfHesw0dmcWHp+cspK743UanA0suA5Q5y8kzY2y6YKrvbIUn69BCAiA==}
@@ -1511,6 +1515,9 @@ packages:
   jpeg-js@0.4.4:
     resolution: {integrity: sha512-WZzeDOEtTOBK4Mdsar0IqEU5sMr3vSV2RqkAIzUEV2BHnUfKGyswWFPFwK5EeDo93K3FohSHbLAjj0s1Wzd+dg==}
 
+  js-tiktoken@1.0.21:
+    resolution: {integrity: sha512-biOj/6M5qdgx5TKjDnFT1ymSpM5tbd3ylwDtrQvFQSu0Z7bBYko2dF+W/aUkXUPuk6IVpRxk/3Q2sHOzGlS36g==}
+
   js-yaml@4.3.2:
     resolution: {integrity: sha512-SFNOvSJ+Dgf/9An904Yx+CgSlIPCkIpao4qo51lpee25TIRejdH3rhR4EZMGoNx3/TP3O+wzWuiTFl4sqbltzA==}
     hasBin: true
@@ -2376,6 +2383,14 @@ snapshots:
     dependencies:
       '@babel/helper-string-parser': 7.29.17
       '@babel/helper-validator-identifier': 7.29.17
+
+  '@cicctencent/agent-core@1.0.87':
+    dependencies:
+      axios: 1.22.0
+      js-tiktoken: 1.0.21
+    transitivePeerDependencies:
+      - debug
+      - supports-color
 
   '@electron/asar@3.4.1':
     dependencies:
@@ -4025,6 +4040,10 @@ snapshots:
   jiti@2.7.0: {}
 
   jpeg-js@0.4.4: {}
+
+  js-tiktoken@1.0.21:
+    dependencies:
+      base64-js: 1.5.1
 
   js-yaml@4.3.2:
     dependencies:

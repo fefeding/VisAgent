@@ -1,13 +1,29 @@
 /**
  * AI Agent 运行器：每个应用 Agent 有独立的对话上下文、任务队列和记忆。
- * 使用 OpenAI 兼容 chat/completions function-calling 协议，截图作为 image_url 注入。
+ * 底层 Agent 循环、工具调度、上下文窗口由 @cicctencent/agent-core 提供。
  */
-import axios from 'axios';
 import * as crypto from 'crypto';
+import {
+  AgentEngine,
+  ToolRegistry,
+  ContextManager,
+  SecurityGuard,
+  createLLMProvider,
+  extractTextFromContent,
+} from '@cicctencent/agent-core';
+import type {
+  LLMProvider,
+  AgentEvent as CoreAgentEvent,
+  Message as CoreMessage,
+  ContentPart,
+  ToolContext as CoreToolContext,
+  ToolDefinition as CoreToolDefinition,
+  Hook,
+} from '@cicctencent/agent-core';
 import { configService } from './config.service';
 import { workspaceService } from './workspace.service';
 import { agentRegistry } from './agent-registry';
-import { buildTools, type ToolContext, type ToolResult } from '../tools';
+import { buildTools, type ToolContext, type ToolResult, type FrameMeta, type ToolDefinition } from '../tools';
 import type { AgentEvent, AppAgent, ChatMessage, MessagePart } from '../types';
 
 function id(): string {
@@ -20,7 +36,7 @@ function now(): number {
 
 /**
  * 按「assistant(tool_calls) + 其全部 tool 结果」为原子组裁剪历史，
- * 避免 slice(-100) 把 tool_call 与 tool 结果切散导致 OpenAI 协议 400。
+ * 避免把 tool_call 与 tool 结果切散导致 OpenAI 协议 400。
  */
 function trimMessageGroups(messages: ChatMessage[], max: number): ChatMessage[] {
   if (messages.length <= max) return messages;
@@ -48,6 +64,7 @@ const SYSTEM_PROMPT = `你是 VisAgent，一个通过本机桌面 GUI 操作软�
 1. 你正在操作的是「当前应用 Agent」绑定的软件。每次运行开始时系统会告诉你应用信息、已保存的流程记忆与未完成任务。
 2. 操作屏幕前先调用 desktop_screenshot 查看现状；修改后再次截图确认结果。
 3. desktop_screenshot 默认只截取当前应用的最小窗口范围（含重叠的子窗口/对话框），不是全屏；图片坐标直接传给 desktop_click，工具会自动换算。只有需要任务栏或系统级对话框时才用 fullScreen=true。
+4. 应用不会自动启动或切换到前台。需要操作已打开的应用时先调用 desktop_focus；只有用户明确要求启动应用时才调用 desktop_launch_app。
 5. 尽量用 desktop_copy_text / desktop_read_clipboard 读取文字而不是靠肉眼识别，减少错误。
 6. 长文本输入用 desktop_paste（剪贴板），短文本用 desktop_type。
 7. 坐标必须来自 desktop_screenshot 返回的图片像素，图片尺寸会一并给出。
@@ -67,8 +84,43 @@ interface RunState {
   controller: AbortController | null;
 }
 
+interface RunRuntime {
+  agentId: string;
+  agent: AppAgent;
+  runId: string;
+  config: ReturnType<typeof configService.get>;
+  sink: EventSink;
+  state: RunState;
+  lastSignature: string;
+  lastFrame: FrameMeta;
+  iterations: number;
+  finished: boolean;
+  assistantMessage?: ChatMessage;
+  errorMessage?: string;
+  errorMessageRef?: ChatMessage;
+  emit: (type: AgentEvent['type'], data?: Record<string, unknown>) => void;
+}
+
+const MAX_PENDING_IMAGES = 2;
+
 export class AIService {
   private runs = new Map<string, RunState>();
+  private runtimes = new Map<string, RunRuntime>();
+  private pendingImages = new Map<string, string[]>();
+
+  private llmProvider?: LLMProvider;
+  private toolRegistry: ToolRegistry;
+  private contextManager: ContextManager;
+  private securityGuard: SecurityGuard;
+  private engine?: AgentEngine;
+  private configSignature = '';
+
+  constructor() {
+    this.toolRegistry = new ToolRegistry();
+    this.contextManager = new ContextManager();
+    this.securityGuard = new SecurityGuard();
+    this.registerTools();
+  }
 
   get runningAgentIds(): string[] {
     return [...this.runs.keys()];
@@ -83,6 +135,7 @@ export class AIService {
     if (!state) return false;
     state.aborted = true;
     state.controller?.abort();
+    this.engine?.abort(agentId);
     return true;
   }
 
@@ -90,8 +143,135 @@ export class AIService {
     sink({ type, agentId, runId, at: now(), data });
   }
 
+  private finish(runtime: RunRuntime, result: { ok: boolean; error?: string; cancelled?: boolean }): void {
+    if (runtime.finished) return;
+    runtime.finished = true;
+    runtime.emit('run_end', {
+      ok: result.ok,
+      ...(result.error ? { error: result.error } : {}),
+      ...(result.cancelled ? { cancelled: true } : {}),
+      iterations: runtime.iterations,
+    });
+  }
+
+  private registerTools(): void {
+    for (const tool of buildTools()) {
+      this.toolRegistry.register({
+        definition: {
+          type: 'function',
+          function: {
+            name: tool.name,
+            description: tool.description,
+            parameters: tool.parameters as CoreToolDefinition['function']['parameters'],
+          },
+        },
+        executor: (args, ctx) => this.executeTool(tool, args, ctx),
+        category: 'custom',
+        concurrent: false,
+      });
+    }
+  }
+
+  private async executeTool(tool: ToolDefinition, args: Record<string, unknown>, coreCtx: CoreToolContext): Promise<string> {
+    const runtime = this.runtimes.get(coreCtx.sessionId);
+    if (!runtime) return `工具上下文已失效：${tool.name}`;
+
+    const ctx: ToolContext = {
+      agentId: runtime.agentId,
+      agent: runtime.agent,
+      allowInput: runtime.config.allowInput,
+      get lastSignature() { return runtime.lastSignature; },
+      setLastSignature(value: string) { runtime.lastSignature = value; },
+      get lastFrame() { return runtime.lastFrame; },
+      setLastFrame(value: FrameMeta) { runtime.lastFrame = value; },
+      emit: (type, data) => runtime.emit(type as AgentEvent['type'], data),
+      aborted: () => runtime.state.aborted || coreCtx.abortSignal?.aborted === true,
+    };
+
+    let result: ToolResult;
+    try {
+      result = await tool.execute(args, ctx);
+    } catch (err: any) {
+      result = { content: `工具执行失败：${err?.message || String(err)}`, error: true };
+    }
+
+    if (result.images?.length && runtime.config.ai.vision) {
+      const queue = this.pendingImages.get(runtime.agentId) || [];
+      this.pendingImages.set(runtime.agentId, [...queue, ...result.images].slice(-MAX_PENDING_IMAGES));
+    }
+    runtime.emit('tool_result', { name: tool.name, result });
+    return result.content || (result.error ? '工具执行失败' : '');
+  }
+
+  private buildHooks(): Hook[] {
+    return [{
+      name: 'visagent-attach-screenshot',
+      event: 'before_prompt_build',
+      handler: async (ctx) => {
+        const images = this.pendingImages.get(ctx.sessionId);
+        if (!images?.length || !ctx.messages) return;
+        this.pendingImages.delete(ctx.sessionId);
+        const imageParts: ContentPart[] = images.map((source) => ({
+          type: 'image',
+          source,
+          mimeType: source.startsWith('data:image/jpeg') ? 'image/jpeg' : 'image/png',
+        }));
+        const lastTool = [...ctx.messages].reverse().find((m) => m.role === 'tool');
+        if (lastTool) {
+          const parts: ContentPart[] = Array.isArray(lastTool.content)
+            ? lastTool.content
+            : [{ type: 'text', text: typeof lastTool.content === 'string' ? lastTool.content : '' }];
+          lastTool.content = [...parts, ...imageParts];
+        } else {
+          ctx.messages.push({
+            role: 'user',
+            content: [{ type: 'text', text: '[应用窗口截图]' }, ...imageParts],
+          });
+        }
+      },
+    }];
+  }
+
+  private configSignatureOf(config: ReturnType<typeof configService.get>): string {
+    const ai = config.ai;
+    return [
+      ai.provider, ai.baseUrl, ai.apiKey, ai.apiKeyHeader || '', ai.model,
+      ai.temperature, ai.maxTokens, ai.maxIterations,
+    ].join('\u0000');
+  }
+
+  private ensureEngine(config: ReturnType<typeof configService.get>): AgentEngine {
+    const signature = this.configSignatureOf(config);
+    if (!this.engine || this.configSignature !== signature) {
+      const ai = config.ai;
+      this.llmProvider = createLLMProvider({
+        provider: ai.provider || 'openai',
+        model: ai.model,
+        apiKey: ai.apiKey,
+        baseUrl: ai.baseUrl,
+        temperature: ai.temperature,
+        maxTokens: ai.maxTokens,
+        timeout: 120000,
+      });
+      this.engine = new AgentEngine({
+        llmProvider: this.llmProvider,
+        toolRegistry: this.toolRegistry,
+        contextManager: this.contextManager,
+        securityGuard: this.securityGuard,
+        basePrompt: SYSTEM_PROMPT,
+        maxIterations: Math.max(1, Math.min(200, Number(ai.maxIterations) || 40)),
+        maxMessages: 100,
+        llmTimeout: 120000,
+        toolTimeout: 120000,
+        hooks: this.buildHooks(),
+      });
+      this.configSignature = signature;
+    }
+    return this.engine;
+  }
+
   /**
-   * 启动一次 Agent 运行。用户消息会先落盘，然后进入 tool-calling 循环。
+   * 启动一次 Agent 运行。用户消息先落盘，然后交给 agent-core 执行工具循环。
    */
   async run(agentId: string, userText: string, sink: EventSink): Promise<{ ok: boolean; error?: string; runId: string }> {
     const agent = agentRegistry.get(agentId);
@@ -103,162 +283,157 @@ export class AIService {
     const controller = new AbortController();
     const state: RunState = { runId, aborted: false, controller };
     this.runs.set(agentId, state);
+    this.pendingImages.delete(agentId);
     this.emit(sink, agentId, 'run_start', runId, { text: userText });
+
+    let engine: AgentEngine | undefined;
+    let runtime: RunRuntime | undefined;
 
     try {
       const config = configService.get();
       if (!config.ai.apiKey) throw new Error('尚未配置 AI API Key，请先在设置中填写');
 
-      // 用户消息落盘
-      const userMessage: ChatMessage = { id: id(), role: 'user', content: String(userText || ''), at: now(), display: true };
+      const userMessage: ChatMessage = {
+        id: id(), role: 'user', content: String(userText || ''), at: now(), display: true,
+      };
       workspaceService.appendMessages(agentId, [userMessage]);
       this.emit(sink, agentId, 'message', runId, { message: userMessage });
 
-      // 构建上下文：system + 历史 + 本应用记忆/任务
-      // liveMessages 持有本轮完整截图（发给模型），落盘时用 stripImages 去掉 base64，避免对话文件膨胀。
       const conversation = workspaceService.getConversation(agentId);
-      // 不在这里自动启动或聚焦应用：必须由用户点「启动应用」或 AI 显式调用 desktop_focus
-      const summary = conversation.summary;
-      const liveMessages: ChatMessage[] = trimMessageGroups(conversation.messages, 100);
-      const context = this.buildContext(agent, summary, liveMessages, config.ai.vision);
+      // 当前用户消息也要写入 engine history：agent-core 只把它作为本轮 userMessage 发给模型，
+      // 不会自动追加到 history，否则落盘时会丢失这条消息。
+      const history = trimMessageGroups(conversation.messages, 100);
+      engine = this.ensureEngine(config);
+      engine.setHistory(agentId, this.toCoreMessages(history));
 
-      const toolDefinitions = buildTools();
-      const tools = toolDefinitions.map((t) => ({
-        type: 'function' as const,
-        function: { name: t.name, description: t.description, parameters: t.parameters },
-      }));
-      const toolMap = new Map(toolDefinitions.map((t) => [t.name, t]));
-
-      let lastSignature = '';
-      let lastFrame: import('../tools').FrameMeta = { originX: 0, originY: 0, scale: 1, scope: 'screen' };
-      const ctx: ToolContext = {
+      runtime = {
         agentId,
         agent,
-        allowInput: config.allowInput,
-        get lastSignature() { return lastSignature; },
-        setLastSignature(value: string) { lastSignature = value; },
-        get lastFrame() { return lastFrame; },
-        setLastFrame(value) { lastFrame = value; },
-        emit: (type, data) => this.emit(sink, agentId, type as AgentEvent['type'], runId, data),
-        aborted: () => state.aborted,
+        runId,
+        config,
+        sink,
+        state,
+        lastSignature: '',
+        lastFrame: { originX: 0, originY: 0, scale: 1, scope: 'screen' },
+        iterations: 0,
+        finished: false,
+        emit: (type, data) => this.emit(sink, agentId, type, runId, data),
       };
+      this.runtimes.set(agentId, runtime);
 
-      const maxIterations = Math.max(1, Math.min(200, Number(config.ai.maxIterations) || 40));
-      for (let iteration = 0; iteration < maxIterations; iteration++) {
-        if (state.aborted) throw new Error('用户已停止本次运行');
+      const systemPromptOverride = this.buildSystemPromptOverride(agent, config);
+      const stream = engine.run({
+        sessionId: agentId,
+        message: String(userText || ''),
+        context: {
+          sessionId: agentId,
+          custom: { visagent: runtime },
+        },
+        abortSignal: controller.signal,
+        systemPromptOverride,
+      });
 
-        const response = await this.complete(context, tools, config.ai, controller.signal);
-        const choice = response.choices?.[0];
-        if (!choice) throw new Error('AI 返回空响应');
-
-        const assistantMessage: ChatMessage = {
-          id: id(),
-          role: 'assistant',
-          content: choice.message?.content || '',
-          tool_calls: choice.message?.tool_calls,
-          at: now(),
-          display: true,
-          meta: { iteration, finishReason: choice.finish_reason },
-        };
-        liveMessages.push(assistantMessage);
-        this.persistMessage(agentId, assistantMessage);
-        this.emit(sink, agentId, 'message', runId, { message: assistantMessage });
-
-        // 只要模型给了 tool_calls 就必须完整执行并回传 tool 结果；
-        // 部分 OpenAI 兼容供应商返回 function call 时 finish_reason 也是 'stop'。
-        const toolCalls = assistantMessage.tool_calls || [];
-        if (!toolCalls.length) {
-          this.emit(sink, agentId, 'run_end', runId, { ok: true, iterations: iteration + 1 });
-          return { ok: true, runId };
-        }
-
-        // 顺序执行工具调用（GUI 操作必须串行）
-        for (const call of toolCalls) {
-          if (state.aborted) throw new Error('用户已停止本次运行');
-          const tool = toolMap.get(call.function.name);
-          if (!tool) {
-            const result: ToolResult = { content: `未知工具：${call.function.name}`, error: true };
-            this.appendToolResult(agentId, liveMessages, call.id, call.function.name, result, config.ai.vision);
-            this.emit(sink, agentId, 'tool_result', runId, { name: call.function.name, result });
-            continue;
-          }
-          let args: any = {};
-          try { args = JSON.parse(call.function.arguments || '{}'); } catch { args = {}; }
-          let result: ToolResult;
-          try {
-            result = await tool.execute(args, ctx);
-          } catch (err: any) {
-            result = { content: `工具执行失败：${err?.message || String(err)}`, error: true };
-          }
-          this.appendToolResult(agentId, liveMessages, call.id, call.function.name, result, config.ai.vision);
-          this.emit(sink, agentId, 'tool_result', runId, { name: call.function.name, result });
-        }
-
-        // 下一轮 tool-calling 上下文需要把工具结果（含截图）带上
-        context.length = 0;
-        context.push(...this.buildContext(agent, summary, trimMessageGroups(liveMessages, 100), config.ai.vision));
+      for await (const coreEvent of stream) {
+        this.handleCoreEvent(coreEvent, runtime);
       }
 
-      throw new Error(`达到最大迭代次数（${maxIterations}），本次运行已停止`);
+      if (state.aborted) {
+        this.cancelRunningTasks(agentId);
+        this.finish(runtime, { ok: false, cancelled: true });
+        return { ok: false, error: '用户已停止', runId };
+      }
+      if (runtime.errorMessage) {
+        this.finish(runtime, { ok: false, error: runtime.errorMessage });
+        return { ok: false, error: runtime.errorMessage, runId };
+      }
+      this.finish(runtime, { ok: true });
+      return { ok: true, runId };
     } catch (err: any) {
       const message = String(err?.message || err).slice(0, 500);
       if (state.aborted) {
-        // 用户主动停止：不写入「运行失败」消息，并把进行中的任务标记为已取消
-        for (const task of workspaceService.getTasks(agentId).tasks) {
-          if (task.status === 'running') {
-            workspaceService.updateTask(agentId, task.id, { status: 'cancelled', result: '用户停止运行' });
-          }
-        }
-        this.emit(sink, agentId, 'run_end', runId, { ok: false, cancelled: true });
+        this.cancelRunningTasks(agentId);
+        runtime?.emit('run_end', { ok: false, cancelled: true });
+        if (runtime) runtime.finished = true;
         return { ok: false, error: '用户已停止', runId };
       }
       const errorMessage: ChatMessage = {
         id: id(), role: 'assistant', content: `运行失败：${message}`, at: now(), display: true,
       };
       workspaceService.appendMessages(agentId, [errorMessage]);
+      this.emit(sink, agentId, 'message', runId, { message: errorMessage });
       this.emit(sink, agentId, 'error', runId, { message });
-      this.emit(sink, agentId, 'run_end', runId, { ok: false, error: message });
+      if (runtime) {
+        runtime.errorMessage = message;
+        runtime.errorMessageRef = errorMessage;
+        this.finish(runtime, { ok: false, error: message });
+      }
       return { ok: false, error: message, runId };
     } finally {
+      this.runtimes.delete(agentId);
+      this.pendingImages.delete(agentId);
+      if (engine && !state.aborted) {
+        try {
+          const saved = this.toPersistedChatMessages(engine.getHistorySnapshot(agentId));
+          if (runtime?.errorMessageRef) saved.push(runtime.errorMessageRef);
+          workspaceService.saveConversation(agentId, saved);
+        } catch { /* 持久化失败不影响本次响应 */ }
+      }
       this.runs.delete(agentId);
     }
   }
 
-  /** 落盘时把图片替换成占位符，避免 base64 撑爆对话文件 */
-  private stripImages(content: string | MessagePart[]): string | MessagePart[] {
-    if (typeof content === 'string') return content;
-    return content.map((part) =>
-      part.type === 'image_url'
-        ? { type: 'text', text: '[image]' }
-        : part,
-    );
+  private handleCoreEvent(event: CoreAgentEvent, runtime: RunRuntime): void {
+    switch (event.type) {
+      case 'thinking':
+        break;
+      case 'tool_call':
+        runtime.emit('tool_call', { name: event.tool, tool: event.tool, args: event.args, callId: event.callId });
+        break;
+      case 'message':
+        break;
+      case 'done': {
+        runtime.iterations = event.iterations || 0;
+        if (!runtime.assistantMessage && event.content) {
+          const message: ChatMessage = {
+            id: id(), role: 'assistant', content: event.content, at: now(), display: true,
+            meta: { iterations: runtime.iterations, usage: event.usage },
+          };
+          runtime.assistantMessage = message;
+          runtime.emit('message', { message });
+        }
+        break;
+      }
+      case 'error': {
+        if (runtime.state.aborted) break;
+        runtime.errorMessage = String(event.error || 'Agent 运行出错').slice(0, 500);
+        const message: ChatMessage = {
+          id: id(), role: 'assistant', content: `运行失败：${runtime.errorMessage}`, at: now(), display: true,
+        };
+        runtime.errorMessageRef = message;
+        workspaceService.appendMessages(runtime.agentId, [message]);
+        runtime.emit('message', { message });
+        runtime.emit('error', { message: runtime.errorMessage });
+        break;
+      }
+      default:
+        break;
+    }
   }
 
-  private persistMessage(agentId: string, message: ChatMessage): void {
-    const persisted: ChatMessage = { ...message, content: this.stripImages(message.content) };
-    workspaceService.appendMessages(agentId, [persisted]);
+  private cancelRunningTasks(agentId: string): void {
+    for (const task of workspaceService.getTasks(agentId).tasks) {
+      if (task.status === 'running') {
+        workspaceService.updateTask(agentId, task.id, { status: 'cancelled', result: '用户停止运行' });
+      }
+    }
   }
 
-  private appendToolResult(agentId: string, liveMessages: ChatMessage[], toolCallId: string, name: string, result: ToolResult, vision: boolean): void {
-    const content: string | MessagePart[] = vision && result.images?.length
-      ? [
-          { type: 'text', text: result.content },
-          ...result.images.map((image) => ({ type: 'image_url' as const, image_url: { url: image, detail: 'auto' as const } })),
-        ]
-      : result.content;
-    const message: ChatMessage = {
-      id: id(), role: 'tool', tool_call_id: toolCallId, name, content, at: now(), display: false,
-    };
-    liveMessages.push(message);
-    this.persistMessage(agentId, message);
-  }
-
-  private buildContext(agent: AppAgent, summary: string | undefined, history: ChatMessage[], vision: boolean): any[] {
+  private buildSystemPromptOverride(agent: AppAgent, config: ReturnType<typeof configService.get>): string {
     const memory = workspaceService.memoryDigest(agent.id);
-    const tasks = workspaceService.getTasks(agent.id).tasks.filter((t) => t.status === 'running' || t.status === 'pending').slice(0, 12);
-    const system = [
-      SYSTEM_PROMPT,
-      '',
+    const tasks = workspaceService.getTasks(agent.id).tasks
+      .filter((t) => t.status === 'running' || t.status === 'pending')
+      .slice(0, 12);
+    return [
       '=== 当前应用 Agent ===',
       workspaceService.describeAgent(agent),
       '',
@@ -268,48 +443,79 @@ export class AIService {
       '=== 该应用进行中的任务 ===',
       tasks.length ? tasks.map((t) => `[${t.status}] ${t.id.slice(0, 8)} ${t.title}: ${t.goal}`).join('\n') : '（暂无）',
       '',
-      summary ? `=== 历史摘要 ===\n${summary}` : '',
-      '',
-      vision ? '你可以看到工具返回的截图，请结合截图判断。' : '当前未启用视觉输入，截图只返回文字描述。',
+      config.ai.vision
+        ? '你可以看到工具返回的截图，请结合截图判断。'
+        : '当前未启用视觉输入，截图只返回文字描述。',
     ].filter(Boolean).join('\n');
-
-    const messages: any[] = [{ role: 'system', content: system }];
-    for (const message of history) {
-      const item: Record<string, unknown> = { role: message.role, content: message.content };
-      if (message.tool_calls) item.tool_calls = message.tool_calls;
-      if (message.tool_call_id) item.tool_call_id = message.tool_call_id;
-      if (message.name) item.name = message.name;
-      messages.push(item);
-    }
-    return messages;
   }
 
-  private async complete(messages: any[], tools: any[], ai: ReturnType<typeof configService.get>['ai'], signal: AbortSignal): Promise<any> {
-    const url = `${String(ai.baseUrl).replace(/\/$/, '')}/chat/completions`;
-    const payload: Record<string, unknown> = {
-      model: ai.model,
-      messages,
-      tools,
-      tool_choice: 'auto',
-      temperature: Number(ai.temperature) || 0,
-      max_tokens: Number(ai.maxTokens) || 4096,
-    };
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${ai.apiKey}`,
-    };
-    if (ai.apiKeyHeader) headers[ai.apiKeyHeader] = ai.apiKey;
-    const response = await axios.post(url, payload, {
-      headers,
-      timeout: 120000,
-      signal,
-      validateStatus: () => true,
-    });
-    if (response.status < 200 || response.status >= 300) {
-      const detail = String(response.data?.error?.message || '').slice(0, 300) || '供应商未返回错误详情';
-      throw new Error(`AI API ${response.status}: ${detail}`);
+  private chatContentToCore(content: string | MessagePart[]): string | ContentPart[] {
+    if (typeof content === 'string') return content;
+    return content.map((part): ContentPart => part.type === 'image_url'
+      ? {
+          type: 'image',
+          source: part.image_url.url,
+          mimeType: part.image_url.url.startsWith('data:image/jpeg') ? 'image/jpeg' : 'image/png',
+          detail: part.image_url.detail,
+        }
+      : { type: 'text', text: part.text });
+  }
+
+  private toCoreMessages(messages: ChatMessage[]): CoreMessage[] {
+    return messages
+      .filter((m) => m.role !== 'system')
+      .map((m) => ({
+        role: m.role,
+        content: this.chatContentToCore(m.content),
+        ...(m.tool_calls ? { tool_calls: m.tool_calls } : {}),
+        ...(m.tool_call_id ? { tool_call_id: m.tool_call_id } : {}),
+        ...(m.name ? { name: m.name } : {}),
+      }));
+  }
+
+  private coreContentToChat(content: string | ContentPart[] | null): string | MessagePart[] {
+    if (typeof content === 'string') return content;
+    if (!content) return '';
+    const parts: MessagePart[] = [];
+    for (const part of content) {
+      if (part.type === 'text') parts.push({ type: 'text', text: part.text });
+      else if (part.type === 'image') parts.push({ type: 'text', text: '[image]' });
+      else parts.push({ type: 'text', text: `[file: ${part.filename}]` });
     }
-    return response.data;
+    return parts;
+  }
+
+  private toPersistedChatMessages(messages: CoreMessage[]): ChatMessage[] {
+    const result: ChatMessage[] = [];
+    for (const m of messages) {
+      if (m.role === 'system') continue;
+      const text = extractTextFromContent(m.content).trim();
+      // agent-core 的 continuation / max-iterations 提示是运行时注入，不应作为用户消息落盘。
+      if (m.role === 'user' && /^\[SYSTEM:/i.test(text)) continue;
+      // 纯 tool_call 消息不展示成空气泡；工具结果仍保留在上下文里。
+      if (m.role === 'assistant' && !text && !m.tool_calls?.length) continue;
+      // continuation nudge 可能让模型重复输出同一段最终答复，只保留首条。
+      if (m.role === 'assistant' && text) {
+        const lastAssistant = [...result].reverse().find((item) => item.role === 'assistant');
+        const lastText = lastAssistant
+          ? typeof lastAssistant.content === 'string'
+            ? lastAssistant.content.trim()
+            : lastAssistant.content.map((part) => part.type === 'text' ? part.text : '').join('').trim()
+          : '';
+        if (lastText === text) continue;
+      }
+      result.push({
+        id: id(),
+        role: m.role,
+        content: this.coreContentToChat(m.content),
+        ...(m.tool_calls ? { tool_calls: m.tool_calls } : {}),
+        ...(m.tool_call_id ? { tool_call_id: m.tool_call_id } : {}),
+        ...(m.name ? { name: m.name } : {}),
+        at: now(),
+        display: m.role !== 'tool' && !(m.role === 'assistant' && !text),
+      });
+    }
+    return result;
   }
 }
 
