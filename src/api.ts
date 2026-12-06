@@ -13,6 +13,12 @@ async function request<T = any>(url: string, options: RequestInit = {}): Promise
 export const api = {
   capabilities: () => request('/api/desktop/capabilities'),
   openApps: () => request('/api/desktop/apps'),
+  runningApps: () => request('/api/desktop/running-apps'),
+  appStatus: (id: string) => request(`/api/agents/${id}/app`),
+  unbindApp: (id: string) => request(`/api/agents/${id}/app`, { method: 'DELETE' }),
+  startApp: (id: string) => request(`/api/agents/${id}/app/start`, { method: 'POST' }),
+  stopApp: (id: string) => request(`/api/agents/${id}/app/stop`, { method: 'POST' }),
+  restartApp: (id: string) => request(`/api/agents/${id}/app/restart`, { method: 'POST' }),
   launchAgent: (id: string) => request(`/api/agents/${id}/launch`, { method: 'POST' }),
   permissions: () => request('/api/desktop/permissions', { method: 'POST' }),
   screenshot: (maxEdge?: number, agentId?: string) => request('/api/desktop/screenshot', { method: 'POST', body: JSON.stringify({ maxEdge, agentId }) }),

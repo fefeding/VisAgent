@@ -3,6 +3,7 @@
  * 内置 Agent 与（未来的）MCP 入口共用同一份定义，避免协议漂移。
  */
 import { desktopService } from './services/desktop.service';
+import { appResolver } from './services/app-resolver.service';
 import { workspaceService } from './services/workspace.service';
 import type { AppAgent } from './types';
 
@@ -34,6 +35,8 @@ export interface ToolContext {
   agentId: string;
   /** 当前应用 Agent（用于聚焦策略 / 窗口裁剪） */
   agent?: AppAgent;
+  /** 本轮解析出的应用会话；由执行器在工具调用前 ensure，截图范围来自它 */
+  session?: import('./types').AppSession | null;
   /** 是否允许注入键鼠（UI 可关闭） */
   allowInput: boolean;
   /** 当前截图去重签名 */
@@ -94,7 +97,8 @@ export function buildTools(): ToolDefinition[] {
       },
       annotations: readonly,
       execute: async (args, ctx) => {
-        const frame = await desktopService.captureFrame(Number(args?.maxEdge) || 0, ctx.agent, !args?.fullScreen);
+        const region = args?.fullScreen ? null : (ctx.session?.region || null);
+        const frame = await desktopService.captureFrame(Number(args?.maxEdge) || 0, region);
         if (!frame) return { content: '截图失败：桌面不可用或权限未授予', error: true };
         if (args?.dedupe && frame.signature === ctx.lastSignature) {
           return { content: `画面未变化（${frame.width}x${frame.height}），已跳过图片。`, data: { width: frame.width, height: frame.height, deduped: true } };
@@ -138,7 +142,7 @@ export function buildTools(): ToolDefinition[] {
         });
         ctx.emit('tool_call', { tool: 'desktop_click', x: point.x, y: point.y });
         if (!args.screenshot) return { content: `已点击 (${point.x}, ${point.y})（桌面坐标）` };
-        const frame = await desktopService.captureFrame(0, ctx.agent, ctx.lastFrame.scope === 'app');
+        const frame = await desktopService.captureFrame(0, ctx.lastFrame.scope === 'app' ? (ctx.session?.region || null) : null);
         if (!frame) return { content: `已点击 (${point.x}, ${point.y})，但后续截图失败` };
         ctx.setLastSignature(frame.signature);
         ctx.setLastFrame({ originX: frame.originX, originY: frame.originY, scale: frame.scale, scope: frame.scope });
@@ -251,7 +255,7 @@ export function buildTools(): ToolDefinition[] {
       parameters: { type: 'object', properties: {}, additionalProperties: false },
       annotations: idempotent,
       execute: async (_args, ctx) => {
-        const result = await desktopService.focusAgent(ctx.agent);
+        const result = await desktopService.focusSession(ctx.session || null);
         ctx.emit('tool_call', { tool: 'desktop_focus', result });
         return { content: result.detail, error: !result.ok };
       },
@@ -268,6 +272,11 @@ export function buildTools(): ToolDefinition[] {
       annotations: idempotent,
       execute: async (args, ctx) => {
         const result = await desktopService.launchApp(String(args.path || ctx.agent?.launchPath || ''));
+        if (result.ok && ctx.agent) {
+          const session = await appResolver.ensure(ctx.agent, { autoLaunch: false });
+          ctx.emit('tool_call', { tool: 'desktop_launch_app', result, session });
+          return { content: session ? `${result.detail}；已指向 ${session.name}（PID ${session.pid}）` : `${result.detail}；暂未识别到应用窗口`, error: false };
+        }
         ctx.emit('tool_call', { tool: 'desktop_launch_app', result });
         return { content: result.detail, error: !result.ok };
       },

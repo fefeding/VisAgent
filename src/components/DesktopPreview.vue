@@ -9,10 +9,13 @@
     <div v-if="!capabilities?.available" class="empty" style="padding: 20px; font-size: 12px; line-height: 1.7">
       {{ capabilities?.reason || '正在检测桌面能力…' }}
     </div>
+    <div v-else-if="notice" class="empty" style="padding: 20px; font-size: 13px; line-height: 1.7">
+      {{ notice }}
+    </div>
     <div v-else class="desktop-view" @click="onCanvasClick">
       <canvas ref="canvasEl" :width="frame?.width || 1" :height="frame?.height || 1"></canvas>
     </div>
-    <div class="control-hint">
+    <div v-if="!notice" class="control-hint">
       预览只读 · 点击画面开启/关闭手动控制（点击后在画面中操作本机；按 Esc 退出控制）
     </div>
   </div>
@@ -21,12 +24,12 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref, watch } from 'vue';
 
-const props = defineProps<{ frame: any; capabilities: any; controlled: boolean }>();
+const props = defineProps<{ frame: any; capabilities: any; controlled: boolean; notice?: string }>();
 const emit = defineEmits(['refresh', 'permissions', 'input', 'toggle-control']);
 const canvasEl = ref<HTMLCanvasElement | null>(null);
 
 watch(() => props.frame, async (frame) => {
-  if (!frame || !canvasEl.value) return;
+  if (!frame) return;
   await new Promise((resolve) => requestAnimationFrame(resolve));
   const canvas = canvasEl.value;
   if (!canvas) return;

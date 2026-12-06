@@ -11,6 +11,7 @@ import { agentRegistry } from './services/agent-registry';
 import { workspaceService } from './services/workspace.service';
 import { configService } from './services/config.service';
 import { desktopService } from './services/desktop.service';
+import { appResolver } from './services/app-resolver.service';
 import { aiService } from './services/ai.service';
 import { mcpBridgeService } from './services/mcp-bridge.service';
 import type { AgentEvent } from './types';
@@ -63,13 +64,13 @@ export function createApp(): express.Express {
   }));
 
   app.post('/api/desktop/screenshot', asyncRoute(async (req, res) => {
-    // 默认按当前应用窗口范围截图；传 fullScreen=true 才截全屏
     const agentId = String(req.body?.agentId || '');
     const agent = agentId ? agentRegistry.get(agentId) : undefined;
     const maxEdge = Number(req.body?.maxEdge) || 0;
-    const frame = req.body?.fullScreen
-      ? await desktopService.captureFrame(maxEdge, undefined, false)
-      : await desktopService.captureFrame(maxEdge, agent, true);
+    // 预览按会话窗口裁剪；没有会话时传 null 走全屏
+    const session = agent && !req.body?.fullScreen ? await appResolver.ensure(agent, { autoLaunch: false }) : null;
+    const region = req.body?.fullScreen ? null : (session?.region || null);
+    const frame = await desktopService.captureFrame(maxEdge, region);
     if (!frame) {
       res.json({ ok: false, error: '截图失败：桌面不可用或权限未授予' });
       return;
@@ -90,19 +91,69 @@ export function createApp(): express.Express {
       const title = String(w.title || '').trim();
       if (!title || seen.has(title)) continue;
       seen.add(title);
-      apps.push({ title, count: 1, left: w.left, top: w.top, width: w.width, height: w.height });
+      apps.push({ title: w.title, count: 1, left: w.left, top: w.top, width: w.width, height: w.height });
     }
     res.json({ ok: true, apps });
   }));
 
-  /** 启动应用：可用于 Agent 配置里的 launchPath */
+  /** 运行中的应用进程（pid / bundleId / path），供选择 Agent 指向哪个应用 */
+  app.get('/api/desktop/running-apps', asyncRoute(async (_req, res) => {
+    res.json({ ok: true, apps: await appResolver.listApps() });
+  }));
+
+  /** 当前 Agent 指向的应用会话状态 */
+  app.get('/api/agents/:id/app', asyncRoute(async (req, res) => {
+    const agent = agentRegistry.get(String(req.params.id));
+    if (!agent) { res.status(404).json({ ok: false, error: 'Agent 不存在' }); return; }
+    res.json({ ok: true, status: await appResolver.status(agent) });
+  }));
+
+  /** 启动并指向应用；也可直接设置身份（app: { bundleId | name | path }） */
+  app.post('/api/agents/:id/app/start', asyncRoute(async (req, res) => {
+    const agent = agentRegistry.get(String(req.params.id));
+    if (!agent) { res.status(404).json({ ok: false, error: 'Agent 不存在' }); return; }
+    const patch: Record<string, unknown> = {};
+    if (req.body?.app) patch.app = req.body.app;
+    if (req.body?.launchPath !== undefined) patch.launchPath = String(req.body.launchPath || '').trim() || undefined;
+    if (req.body?.focus !== undefined) patch.focus = req.body.focus;
+    const target = Object.keys(patch).length ? (agentRegistry.update(agent.id, patch) || agent) : agent;
+    const session = await appResolver.ensure(target, { autoLaunch: true });
+    res.json({
+      ok: !!session,
+      status: await appResolver.status(target),
+      detail: session ? `已启动并指向 ${session.name}（PID ${session.pid}）` : '未能启动或识别目标应用',
+    });
+  }));
+
+  /** 停止由本 Agent 启动的实例（不停止用户自己打开的应用） */
+  app.post('/api/agents/:id/app/stop', asyncRoute(async (req, res) => {
+    const agent = agentRegistry.get(String(req.params.id));
+    if (!agent) { res.status(404).json({ ok: false, error: 'Agent 不存在' }); return; }
+    const result = await appResolver.stop(agent);
+    res.json(result);
+  }));
+
+  /** 重启并重新指向新实例 */
+  app.post('/api/agents/:id/app/restart', asyncRoute(async (req, res) => {
+    const agent = agentRegistry.get(String(req.params.id));
+    if (!agent) { res.status(404).json({ ok: false, error: 'Agent 不存在' }); return; }
+    res.json(await appResolver.restart(agent));
+  }));
+
+  /** 解除指向（不退出应用） */
+  app.delete('/api/agents/:id/app', (req, res) => {
+    appResolver.release(String(req.params.id));
+    res.json({ ok: true });
+  });
+
+  /** 兼容旧入口：启动并指向 */
   app.post('/api/agents/:id/launch', asyncRoute(async (req, res) => {
     const agent = agentRegistry.get(String(req.params.id));
     if (!agent) { res.status(404).json({ ok: false, error: 'Agent 不存在' }); return; }
-    const target = String(req.body?.launchPath || agent.launchPath || '');
-    if (!target) { res.status(400).json({ ok: false, error: '未配置启动路径' }); return; }
-    const result = await desktopService.launchApp(target);
-    res.json({ ok: result.ok, detail: result.detail });
+    const target = String(req.body?.launchPath || '').trim();
+    const next = target ? (agentRegistry.update(agent.id, { launchPath: target }) || agent) : agent;
+    const session = await appResolver.ensure(next, { autoLaunch: true });
+    res.json({ ok: !!session, detail: session ? `已启动并指向 ${session.name}（PID ${session.pid}）` : '未能启动或识别目标应用' });
   }));
 
   // ---- 配置 ----

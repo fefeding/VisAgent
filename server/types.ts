@@ -55,12 +55,74 @@ export interface AppAgent {
   };
   /** 自定义窗口标题关键词（主窗口 + 子界面），用于最小范围截图；留空则用 focus.target */
   captureWindowTitles?: string[];
-  /** 应用启动路径（可执行文件 / .app / 快捷方式），仅用户主动点击「启动应用」时使用 */
+  /** 应用身份（稳定标识；旧 Agent 会根据 focus/launchPath 自动推导） */
+  app?: AppIdentity;
+  /** 应用启动路径（可执行文件 / .app / 快捷方式）；配置后 Agent 运行前会自动启动并指向它 */
   launchPath?: string;
   /** agent 是否启用（停用后不能再启动对话） */
   enabled: boolean;
   createdAt: number;
   updatedAt: number;
+}
+
+/** 应用身份：稳定标识一个应用，不依赖窗口标题 */
+export interface AppIdentity {
+  /** macOS bundle id，最精确 */
+  bundleId?: string;
+  /** 应用 / 进程名 */
+  name?: string;
+  /** 可执行文件 / .app 包路径 */
+  path?: string;
+}
+
+/** 属于某个应用进程的可见窗口（逻辑桌面坐标） */
+export interface AppWindow {
+  title: string;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+/** 截图范围：主窗口 + 子窗口的最小包围盒 */
+export interface CaptureRegion {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  windows: string[];
+}
+
+/** 解析后的应用会话：Agent 所有 GUI 操作的唯一目标 */
+export interface AppSession {
+  agentId: string;
+  identity: AppIdentity;
+  pid: number;
+  name: string;
+  bundleId?: string;
+  path?: string;
+  windows: AppWindow[];
+  /** 所有窗口的最小包围盒；无窗口时为 null，退化为全屏 */
+  region: CaptureRegion | null;
+  /** 本次会话是否由 VisAgent 启动（决定能否 stop/restart） */
+  launchedByUs: boolean;
+  since: number;
+}
+
+/** UI 展示用的会话状态 */
+export interface AppStatus {
+  session: AppSession | null;
+  running: boolean;
+  message: string;
+}
+
+/** 系统中可枚举的运行中应用（供 UI 选择身份） */
+export interface RunningApp {
+  pid: number;
+  name: string;
+  bundleId?: string;
+  path?: string;
+  windowTitles: string[];
 }
 
 export type TaskStatus = 'pending' | 'running' | 'done' | 'failed' | 'cancelled';

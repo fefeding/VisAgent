@@ -10,7 +10,7 @@ import * as zlib from 'zlib';
 import * as crypto from 'crypto';
 import { createRequire } from 'module';
 import { execFile } from 'child_process';
-import type { AppAgent } from '../types';
+import type { AppSession } from '../types';
 
 /** 窗口标题/进程名只允许安全字符，避免 AppleScript / PowerShell 注入 */
 function sanitizeTarget(value: string): string {
@@ -24,6 +24,28 @@ function isSafeToken(value: string): boolean {
 export function sanitizeFocusTarget(value: string): string {
   const clean = sanitizeTarget(value);
   return isSafeToken(clean) ? clean : '';
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function splitCsvLine(line: string): string[] {
+  const out: string[] = [];
+  let cur = '';
+  let quoted = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (quoted && line[i + 1] === '"') { cur += '"'; i++; }
+      else quoted = !quoted;
+    } else if (ch === ',' && !quoted) {
+      out.push(cur);
+      cur = '';
+    } else cur += ch;
+  }
+  out.push(cur);
+  return out;
 }
 
 export type DesktopButton = 'left' | 'middle' | 'right';
@@ -158,9 +180,14 @@ for (const ch of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') CODE_TO_KEY[`Key${ch}`] = ch;
 
 function runCommand(command: string, args: string[]): Promise<{ ok: boolean; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
-    execFile(command, args, { timeout: 5000 }, (err, stdout, stderr) => {
-      resolve({ ok: !err, stdout: String(stdout || ''), stderr: String(stderr || '') });
-    });
+    try {
+      execFile(command, args, { timeout: 5000 }, (err, stdout, stderr) => {
+        resolve({ ok: !err, stdout: String(stdout || ''), stderr: String(stderr || '') });
+      });
+    } catch (err: any) {
+      // 受限环境下 execFile 可能同步抛 EPERM，不能让桌面能力整体 500
+      resolve({ ok: false, stdout: '', stderr: err?.message || String(err) });
+    }
   });
 }
 
@@ -308,71 +335,33 @@ export class DesktopService {
     }
   }
 
-  /**
-   * 计算应用截图范围：主窗口 + 与之重叠/包含的子窗口（对话框、弹出层）的最小包围盒。
-   * 匹配规则：focus.target 命中标题；或使用 agent.captureWindowTitles 自定义标题关键词。
-   */
-  async appRegion(agent: AppAgent | undefined): Promise<CaptureRegion | null> {
-    const windows = await this.listWindows();
-    if (!windows.length) return null;
-    const keywords = (agent as any)?.captureWindowTitles as string[] | undefined;
-    const explicit = Array.isArray(keywords) && keywords.length > 0;
-    const target = sanitizeFocusTarget(agent?.focus?.target || '');
-    const patterns = (explicit ? keywords : target ? [target] : [])
-      .map((k) => sanitizeFocusTarget(k).toLowerCase())
-      .filter(Boolean);
-    if (!patterns.length) return null;
-
-    const matches = windows.filter((w) => {
-      const title = (w.title || '').toLowerCase();
-      return patterns.some((p) => title.includes(p));
-    });
-    if (!matches.length) return null;
-
-    // 显式配置标题时，只取这些窗口（用户已明确指定主窗口与子界面），避免把重叠的其它应用窗口框进来。
-    if (explicit) {
-      const left = Math.max(0, Math.min(...matches.map((w) => w.left)));
-      const top = Math.max(0, Math.min(...matches.map((w) => w.top)));
-      const right = Math.min(this.screenWidth || 4096, Math.max(...matches.map((w) => w.left + w.width)));
-      const bottom = Math.min(this.screenHeight || 4096, Math.max(...matches.map((w) => w.top + w.height)));
-      if (right <= left || bottom <= top) return null;
-      return {
-        left, top, width: right - left, height: bottom - top,
-        windows: matches.map((w) => w.title).filter(Boolean),
-      };
+  /** 停止指定进程（仅用于 AppResolver 结束由本 Agent 启动的实例） */
+  async stopProcess(pid: number, name: string): Promise<{ ok: boolean; detail: string }> {
+    if (!pid || pid <= 0 || pid === process.pid) return { ok: false, detail: '无效的进程 PID' };
+    if (process.platform === 'darwin') {
+      await runCommand('osascript', ['-e', `tell application "${sanitizeTarget(name)}" to quit`]);
+    } else if (process.platform === 'win32') {
+      await runCommand('taskkill', ['/PID', String(pid)]);
+    } else {
+      await runCommand('kill', ['-TERM', String(pid)]);
     }
-
-    // 未显式配置时：把中心落在主窗口外扩 120px、尺寸不超过主窗口 1.6 倍的窗口视为子界面。
-    const primary = matches[0];
-    const expanded = {
-      left: primary.left - 120, top: primary.top - 120,
-      right: primary.left + primary.width + 120, bottom: primary.top + primary.height + 120,
-    };
-    const included = windows.filter((w) => {
-      if (matches.some((m) => m.id === w.id)) return true;
-      const cx = w.left + w.width / 2;
-      const cy = w.top + w.height / 2;
-      return cx >= expanded.left && cx <= expanded.right && cy >= expanded.top && cy <= expanded.bottom
-        && w.width <= primary.width * 1.6 && w.height <= primary.height * 1.6;
-    });
-
-    const left = Math.max(0, Math.min(...included.map((w) => w.left)));
-    const top = Math.max(0, Math.min(...included.map((w) => w.top)));
-    const right = Math.min(this.screenWidth || 4096, Math.max(...included.map((w) => w.left + w.width)));
-    const bottom = Math.min(this.screenHeight || 4096, Math.max(...included.map((w) => w.top + w.height)));
-    if (right <= left || bottom <= top) return null;
-    return {
-      left, top, width: right - left, height: bottom - top,
-      windows: included.map((w) => w.title).filter(Boolean),
-    };
+    await sleep(800);
+    // 再检查一次：若仍存活则按用户显式停止请求强制结束
+    const check = process.platform === 'win32'
+      ? await runCommand('powershell', ['-NoProfile', '-Command', `Get-Process -Id ${pid} -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessName`])
+      : await runCommand('ps', ['-p', String(pid), '-o', 'comm=']);
+    if (check.stdout.trim()) {
+      if (process.platform === 'win32') await runCommand('taskkill', ['/PID', String(pid), '/F']);
+      else await runCommand('kill', ['-9', String(pid)]);
+    }
+    return { ok: true, detail: `已停止 ${name}（PID ${pid}）` };
   }
 
-  /** 主动拒绝抓屏时的授权弹窗风险：未授权返回 null，不调用 grab。支持按应用窗口区域裁剪。 */
-  async captureFrame(maxEdge = 0, agent?: AppAgent, useAppRegion = true): Promise<DesktopFrame | null> {
+  /** 抓屏；region 由 AppResolver 按会话窗口计算，null 表示全屏 */
+  async captureFrame(maxEdge = 0, region: CaptureRegion | null = null): Promise<DesktopFrame | null> {
     return this.mutex.run(async () => {
       if (!this.ensure() || this.permissionFailureReason()) return null;
       try {
-        const region = useAppRegion ? await this.appRegion(agent) : null;
         const grabbed = await this.nut.screen.grab();
         const image = grabbed.colorMode === 0 ? await grabbed.toRGB() : grabbed;
         const channels = image.channels || 3;
@@ -544,30 +533,27 @@ export class DesktopService {
     return key[mapped];
   }
 
-  /** 把目标应用带到前台；失败时如实返回，避免 AI 误以为聚焦成功 */
-  async focusAgent(agent: AppAgent | undefined): Promise<{ ok: boolean; detail: string }> {
+  /** 把会话指向的应用带到前台（按 PID / bundle id，不靠窗口标题） */
+  async focusSession(session: AppSession | null): Promise<{ ok: boolean; detail: string }> {
     return this.mutex.run(async () => {
-      const unsafeTarget = agent?.focus?.target;
-      if (!unsafeTarget) return { ok: true, detail: '未配置聚焦目标，沿用当前前台窗口' };
-      const target = sanitizeFocusTarget(unsafeTarget);
-      if (!target) return { ok: false, detail: '聚焦目标包含不允许的字符，已拒绝' };
-      const match = agent?.focus?.match || (process.platform === 'darwin' ? 'name' : 'title');
+      if (!session) return { ok: false, detail: '没有可用的应用会话' };
+      const name = sanitizeFocusTarget(session.name);
+      const bundleId = sanitizeFocusTarget(session.bundleId || '');
       let result: { ok: boolean; stderr: string };
       if (process.platform === 'darwin') {
-        const script = match === 'bundle'
-          ? `tell application "System Events" to set frontmost of (first application process whose bundle identifier is "${target}") to true`
-          : `tell application "${target}" to activate`;
+        const script = bundleId
+          ? `tell application "System Events" to set frontmost of (first application process whose bundle identifier is "${bundleId}") to true`
+          : (name ? `tell application "${name}" to activate` : `tell application "System Events" to set frontmost of (first application process whose unix id is ${session.pid}) to true`);
         result = await runCommand('osascript', ['-e', script]);
       } else if (process.platform === 'win32') {
-        // PowerShell -like 通配符里的特殊字符用方括号转义，target 已限制为安全字符
         result = await runCommand('powershell', ['-NoProfile', '-Command',
-          `$p = Get-Process | Where-Object { $_.MainWindowTitle -like "*${target}*" -or $_.ProcessName -like "*${target}*" } | Select-Object -First 1; if ($p) { [void](New-Object -ComObject WScript.Shell).AppActivate($p.Id) }`]);
+          `if (Get-Process -Id ${session.pid} -ErrorAction SilentlyContinue) { [void](New-Object -ComObject WScript.Shell).AppActivate(${session.pid}) } else { exit 1 }`]);
       } else {
-        result = await runCommand('wmctrl', ['-a', target]);
+        result = await runCommand('wmctrl', ['-ia', String(session.pid)]);
       }
       return result.ok
-        ? { ok: true, detail: `已聚焦：${target}` }
-        : { ok: false, detail: `聚焦失败：${target}（${result.stderr.slice(0, 200) || '命令执行失败'}）` };
+        ? { ok: true, detail: `已聚焦：${session.name}（PID ${session.pid}）` }
+        : { ok: false, detail: `聚焦失败：${session.name}（${result.stderr.slice(0, 200) || '命令执行失败'}）` };
     });
   }
 

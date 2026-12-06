@@ -39,6 +39,7 @@ export class AgentRegistry {
       color: input.color || '#6c8cff',
       emoji: input.emoji || '🖥️',
       focus: input.focus,
+      app: input.app,
       captureWindowTitles: Array.isArray(input.captureWindowTitles)
         ? input.captureWindowTitles.map((s) => String(s)).filter(Boolean).slice(0, 20)
         : undefined,

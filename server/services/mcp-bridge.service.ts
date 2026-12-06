@@ -12,6 +12,7 @@ import { agentRegistry } from './agent-registry';
 import { workspaceService } from './workspace.service';
 import { configService } from './config.service';
 import { aiService } from './ai.service';
+import { appResolver } from './app-resolver.service';
 import { buildTools, type FrameMeta, type ToolContext, type ToolResult } from '../tools';
 import { MCP_GUI_TOOL_NAMES } from '../mcp-tools';
 
@@ -214,9 +215,11 @@ export class McpBridgeService {
     if (!definition) throw new Error(`Unknown GUI tool: ${name}`);
 
     const bridge = this;
+    const session = await appResolver.ensure(agent, { autoLaunch: true });
     const ctx: ToolContext = {
       agentId,
       agent,
+      session,
       allowInput: configService.get().allowInput,
       get lastSignature() { return bridge.lastSignature; },
       setLastSignature(value: string) { bridge.lastSignature = value; },

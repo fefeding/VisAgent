@@ -23,6 +23,7 @@ import type {
 import { configService } from './config.service';
 import { workspaceService } from './workspace.service';
 import { agentRegistry } from './agent-registry';
+import { appResolver } from './app-resolver.service';
 import { buildTools, type ToolContext, type ToolResult, type FrameMeta, type ToolDefinition } from '../tools';
 import type { AgentEvent, AppAgent, ChatMessage, MessagePart } from '../types';
 
@@ -63,12 +64,12 @@ const SYSTEM_PROMPT = `你是 VisAgent，一个通过本机桌面 GUI 操作软�
 你有稳定的工作规则：
 1. 你正在操作的是「当前应用 Agent」绑定的软件。每次运行开始时系统会告诉你应用信息、已保存的流程记忆与未完成任务。
 2. 操作屏幕前先调用 desktop_screenshot 查看现状；修改后再次截图确认结果。
-3. desktop_screenshot 默认只截取当前应用的最小窗口范围（含重叠的子窗口/对话框），不是全屏；图片坐标直接传给 desktop_click，工具会自动换算。只有需要任务栏或系统级对话框时才用 fullScreen=true。
-4. 应用不会自动启动或切换到前台。需要操作已打开的应用时先调用 desktop_focus；只有用户明确要求启动应用时才调用 desktop_launch_app。
+3. desktop_screenshot 默认只截取当前 Agent 指向的应用窗口（按进程归属，含对话框/弹出层），不是全屏；图片坐标直接传给 desktop_click，工具会自动换算。只有需要任务栏或系统级对话框时才用 fullScreen=true。
+4. 每次工具调用前系统已自动确保目标应用会话：未运行且配置了启动路径时会自动启动并指向，无需手动调用 desktop_launch_app。应用窗口被关闭后再次调用会自动重建会话。
 5. 尽量用 desktop_copy_text / desktop_read_clipboard 读取文字而不是靠肉眼识别，减少错误。
 6. 长文本输入用 desktop_paste（剪贴板），短文本用 desktop_type。
 7. 坐标必须来自 desktop_screenshot 返回的图片像素，图片尺寸会一并给出。
-8. 键鼠注入如果需要先聚焦应用，调用 desktop_focus；不要假设目标窗口在前台。
+8. 键鼠注入前先调用 desktop_focus 把会话指向的应用带到前台；不要假设目标窗口在前台。
 9. 多步骤任务用 task_create / task_update 记录进度，让用户可见。
 10. 当你摸索出一条可重复的路径（「在这个软件里做某事的固定步骤」），用 memory_remember_workflow 保存；复用已保存流程时用 memory_mark_workflow_used。用户明确告知的偏好/事实用 memory_remember_fact 保存。
 11. 记忆和任务都是「当前应用独享」的，不要混入其它应用的信息。
@@ -164,9 +165,19 @@ export class AIService {
     const runtime = this.runtimes.get(coreCtx.sessionId);
     if (!runtime) return `工具上下文已失效：${tool.name}`;
 
+    // 所有 GUI 工具执行前确保应用会话：失效重建 / 未启动时自动拉起并指向
+    const session = await appResolver.ensure(runtime.agent, { autoLaunch: true });
+    if (!session) {
+      runtime.emit('tool_result', {
+        name: 'app_session',
+        result: { content: `目标应用「${runtime.agent.name}」不可用：未运行且无法自动启动`, error: true },
+      });
+    }
+
     const ctx: ToolContext = {
       agentId: runtime.agentId,
       agent: runtime.agent,
+      session,
       allowInput: runtime.config.allowInput,
       get lastSignature() { return runtime.lastSignature; },
       setLastSignature(value: string) { runtime.lastSignature = value; },

@@ -19,7 +19,13 @@
           <span class="status-dot" :class="{ bad: capabilities && !capabilities.available }"></span>
           {{ capabilities?.available ? '桌面就绪' : '桌面不可用' }}
         </span>
-        <button v-if="selectedAgent?.launchPath" class="btn small" title="按配置路径启动应用" @click="launchSelected">启动应用</button>
+        <template v-if="selectedAgent">
+          <span class="muted" style="font-size: 12px" :class="{ bad: !appStatus?.running }" :title="appStatus?.message || ''">{{ appStatusText }}</span>
+          <button class="btn small" :disabled="appBusy" title="启动并指向应用" @click="startApp">启动</button>
+          <button class="btn small" :disabled="appBusy || !appStatus?.session?.launchedByUs" title="停止由本 Agent 启动的实例" @click="stopApp">停止</button>
+          <button class="btn small" :disabled="appBusy || !selectedAgent.launchPath" title="重启并重新指向新实例" @click="restartApp">重启</button>
+          <button v-if="appStatus?.session" class="btn small" :disabled="appBusy" title="解除指向，不退出应用" @click="unbindApp">解除指向</button>
+        </template>
         <button v-if="selectedAgent" class="btn small" @click="openEditModal">编辑</button>
         <button v-if="selectedAgent" class="btn small danger" @click="deleteAgent">删除</button>
       </div>
@@ -48,6 +54,7 @@
               :frame="frame"
               :capabilities="capabilities"
               :controlled="controlled"
+              :notice="previewNotice"
               @refresh="loadDesktop"
               @permissions="checkPermissions"
               @input="manualInput"
@@ -68,6 +75,7 @@
               :frame="frame"
               :capabilities="capabilities"
               :controlled="controlled"
+              :notice="previewNotice"
               @refresh="loadDesktop"
               @permissions="checkPermissions"
               @input="manualInput"
@@ -105,38 +113,28 @@
           <input v-model="agentForm.description" placeholder="这个应用用来做什么" />
         </div>
         <div class="field">
-          <label>前台聚焦目标（可选）</label>
-          <input v-model="agentForm.focusTarget" placeholder="macOS 应用名 / bundle id；Windows 进程名或窗口标题；Linux wmctrl 名称" />
-        </div>
-        <div class="field">
-          <label>聚焦匹配方式</label>
-          <select v-model="agentForm.focusMatch">
-            <option value="name">应用名 / 窗口名</option>
-            <option value="bundle">macOS bundle id</option>
-            <option value="title">窗口标题</option>
-            <option value="process">进程名</option>
-          </select>
-        </div>
-        <div class="field">
-          <label>窗口标题关键词（截图范围，逗号分隔）</label>
-          <input v-model="agentForm.windowTitles" placeholder="留空则用聚焦目标匹配；多个主窗口/子界面标题用逗号分隔，如：微信,文件传输助手" />
-          <div class="field-hint">AI 截图只覆盖这些窗口的最小范围，而不是整屏。</div>
-        </div>
-        <div class="field">
-          <label>从当前已打开的应用选择</label>
+          <label>目标应用（从已运行应用选择）</label>
           <div class="picker">
-            <select v-model="selectedOpenApp">
-              <option value="">— 选择一个已打开的窗口 —</option>
-              <option v-for="app in openApps" :key="app.title" :value="app.title">{{ app.title }} ({{ app.width }}×{{ app.height }})</option>
+            <select :value="selectedRunningPid" @change="pickRunningApp(($event.target as HTMLSelectElement).value)">
+              <option value="">— 选择运行中的应用 —</option>
+              <option v-for="app in runningApps" :key="app.pid" :value="app.pid">
+                {{ app.name }}{{ app.bundleId ? ` · ${app.bundleId}` : '' }}（PID {{ app.pid }}）
+              </option>
             </select>
-            <button class="btn small" @click="loadOpenApps">刷新</button>
+            <button class="btn small" @click="loadRunningApps">刷新</button>
           </div>
-          <div class="field-hint">选择后自动填入「聚焦目标」和「窗口标题关键词」，截图范围即该应用窗口。</div>
+          <div class="field-hint">选择后自动填入应用身份（bundle id / 名称 / 路径）。Agent 会稳定指向该应用，截图范围按其进程归属的所有窗口计算。</div>
+        </div>
+        <div class="field">
+          <label>应用身份（bundle id / 名称 / 路径，至少一项）</label>
+          <input v-model="agentForm.bundleId" placeholder="macOS bundle id，如 com.tencent.WeChat" />
+          <input v-model="agentForm.appName" placeholder="应用名 / 进程名，如 微信、WeChat" style="margin-top: 6px" />
+          <input v-model="agentForm.appPath" placeholder="可执行文件或 .app 路径" style="margin-top: 6px" />
         </div>
         <div class="field">
           <label>应用启动路径（可选）</label>
           <input v-model="agentForm.launchPath" placeholder="例如：/Applications/WeChat.app 或 C:\\Program Files\\App\\app.exe" />
-          <div class="field-hint">仅在你点击顶部「启动应用」时拉起，对话不会自动启动。不填则只操作已打开的应用。</div>
+          <div class="field-hint">配置后 Agent 运行前会自动启动并指向该应用；未配置则只指向已打开的应用。</div>
         </div>
         <div class="modal-actions">
           <button class="btn" @click="showAgentModal = showEditModal = false">取消</button>
@@ -150,7 +148,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
 import { api, connectEvents } from './api';
 import AgentSidebar from './components/AgentSidebar.vue';
 import ChatPanel from './components/ChatPanel.vue';
@@ -166,23 +164,27 @@ const config = ref<any>(null);
 const capabilities = ref<any>(null);
 const frame = ref<any>(null);
 const controlled = ref(false);
+const appStatus = ref<any>(null);
+const appBusy = ref(false);
+const runningApps = ref<any[]>([]);
+const selectedRunningPid = ref('');
 const messages = ref<any[]>([]);
 const tasks = ref<any[]>([]);
 const memory = ref<any>({ workflows: [], facts: [] });
 const runningAgents = ref<Set<string>>(new Set());
 const running = computed(() => runningAgents.value.has(selectedId.value));
+const appStatusText = computed(() => appStatus.value?.message || '应用状态未知');
+/** 会话存在才抓屏；无窗口的会话由后端退化为全屏截图 */
+const appCanPreview = computed(() => !!appStatus.value?.running);
+const previewNotice = computed(() => {
+  if (!appStatus.value) return '正在检测应用状态…';
+  if (appStatus.value.running) return '';
+  return appStatus.value.message || '当前应用未启动，点顶部「启动」后开始预览';
+});
 const showAgentModal = ref(false);
 const showEditModal = ref(false);
 const toast = ref('');
-const agentForm = reactive({ name: '', emoji: '🖥️', category: '', description: '', focusTarget: '', focusMatch: 'name', windowTitles: '', launchPath: '' });
-const openApps = ref<any[]>([]);
-const selectedOpenApp = ref('');
-watch(selectedOpenApp, (title) => {
-  if (!title) return;
-  agentForm.focusTarget = title;
-  agentForm.windowTitles = title;
-  if (!agentForm.name.trim()) agentForm.name = title;
-});
+const agentForm = reactive({ name: '', emoji: '🖥️', category: '', description: '', bundleId: '', appName: '', appPath: '', launchPath: '' });
 const configPatch = reactive<any>({});
 
 const selectedAgent = computed(() => agents.value.find((a) => a.id === selectedId.value));
@@ -209,6 +211,8 @@ async function loadAgents() {
 async function selectAgent(id: string) {
   selectedId.value = id;
   activeTab.value = 'chat';
+  frame.value = null;
+  await loadAppStatus();
   await Promise.all([loadAgentData(), loadDesktop()]);
 }
 
@@ -231,12 +235,95 @@ async function loadConfig() {
 async function loadDesktop() {
   try {
     capabilities.value = (await api.capabilities()).capabilities;
-    if (capabilities.value?.available) {
+    if (capabilities.value?.available && appCanPreview.value) {
       // 传入当前 Agent，预览只显示该应用窗口范围，而不是整屏
       const data = await api.screenshot(config.value?.maxImageEdge || 1600, selectedId.value || undefined);
       if (data.ok) frame.value = data.frame;
+    } else {
+      // 应用未启动 / 未绑定时不抓屏，也不保留上一张可能属于别的应用的图
+      frame.value = null;
     }
   } catch (err: any) { notify(err.message); }
+}
+
+async function loadAppStatus() {
+  if (!selectedId.value) { appStatus.value = null; frame.value = null; return; }
+  try {
+    const data = await api.appStatus(selectedId.value);
+    if (!data.ok) return;
+    const wasRunning = !!appStatus.value?.running;
+    appStatus.value = data.status;
+    if (wasRunning && !data.status.running) frame.value = null;
+  } catch { /* 状态轮询失败不影响对话 */ }
+}
+
+async function refreshAfterAppAction(detail?: string) {
+  if (detail) notify(detail);
+  await loadAgents();
+  await loadAppStatus();
+  await loadDesktop();
+}
+
+async function startApp() {
+  if (!selectedId.value || appBusy.value) return;
+  appBusy.value = true;
+  try {
+    const result = await api.startApp(selectedId.value);
+    await refreshAfterAppAction(result.ok ? `已启动并绑定 ${result.status?.binding?.name || '应用'}` : result.error);
+  } catch (err: any) { notify(err.message); }
+  finally { appBusy.value = false; }
+}
+
+async function stopApp() {
+  if (!selectedId.value || appBusy.value) return;
+  const name = appStatus.value?.binding?.name || '应用';
+  if (!confirm(`确定停止「${name}」吗？未保存的内容可能丢失。`)) return;
+  appBusy.value = true;
+  try {
+    const result = await api.stopApp(selectedId.value);
+    await refreshAfterAppAction(result.ok ? result.detail : result.error);
+  } catch (err: any) { notify(err.message); }
+  finally { appBusy.value = false; }
+}
+
+async function restartApp() {
+  if (!selectedId.value || appBusy.value) return;
+  if (!confirm('确定重启当前绑定应用吗？未保存的内容可能丢失。')) return;
+  appBusy.value = true;
+  try {
+    const result = await api.restartApp(selectedId.value);
+    await refreshAfterAppAction(result.ok ? result.detail : result.error);
+  } catch (err: any) { notify(err.message); }
+  finally { appBusy.value = false; }
+}
+
+async function unbindApp() {
+  if (!selectedId.value || appBusy.value) return;
+  appBusy.value = true;
+  try {
+    await api.unbindApp(selectedId.value);
+    await refreshAfterAppAction('已解除应用绑定');
+  } catch (err: any) { notify(err.message); }
+  finally { appBusy.value = false; }
+}
+
+async function loadRunningApps() {
+  try {
+    const data = await api.runningApps();
+    runningApps.value = data.apps || [];
+    if (!runningApps.value.some((app) => String(app.pid) === String(selectedRunningPid.value))) selectedRunningPid.value = '';
+  } catch (err: any) { notify(err.message); }
+}
+
+function pickRunningApp(pid: string) {
+  selectedRunningPid.value = pid;
+  const app = runningApps.value.find((a) => String(a.pid) === pid);
+  if (!app) return;
+  agentForm.bundleId = app.bundleId || '';
+  agentForm.appName = app.name || '';
+  agentForm.appPath = app.path || '';
+  if (!agentForm.name.trim()) agentForm.name = app.name;
+  if (!agentForm.launchPath.trim() && app.path) agentForm.launchPath = app.path;
 }
 
 async function checkPermissions() {
@@ -246,14 +333,10 @@ async function checkPermissions() {
   } catch (err: any) { notify(err.message); }
 }
 
-async function loadOpenApps() {
-  try { openApps.value = (await api.openApps()).apps || []; } catch (err: any) { notify(err.message); }
-}
-
 function openCreateModal() {
-  Object.assign(agentForm, { name: '', emoji: '🖥️', category: '', description: '', focusTarget: '', focusMatch: 'name', windowTitles: '', launchPath: '' });
-  selectedOpenApp.value = '';
-  void loadOpenApps();
+  Object.assign(agentForm, { name: '', emoji: '🖥️', category: '', description: '', bundleId: '', appName: '', appPath: '', launchPath: '' });
+  selectedRunningPid.value = '';
+  void loadRunningApps();
   showAgentModal.value = true;
 }
 
@@ -261,16 +344,16 @@ function editAgentById(id: string) {
   const agent = agents.value.find((a) => a.id === id);
   if (!agent) return;
   selectedId.value = id;
-  selectedOpenApp.value = '';
-  void loadOpenApps();
+  selectedRunningPid.value = '';
+  void loadRunningApps();
   Object.assign(agentForm, {
     name: agent.name || '',
     emoji: agent.emoji || '🖥️',
     category: agent.category || '',
     description: agent.description || '',
-    focusTarget: agent.focus?.target || '',
-    focusMatch: agent.focus?.match || 'name',
-    windowTitles: (agent.captureWindowTitles || []).join(', '),
+    bundleId: agent.app?.bundleId || '',
+    appName: agent.app?.name || agent.focus?.target || '',
+    appPath: agent.app?.path || '',
     launchPath: agent.launchPath || '',
   });
   showEditModal.value = true;
@@ -281,13 +364,18 @@ function openEditModal() {
 }
 
 async function saveAgent() {
+  const app = {
+    bundleId: agentForm.bundleId.trim() || undefined,
+    name: agentForm.appName.trim() || undefined,
+    path: agentForm.appPath.trim() || undefined,
+  };
   const payload = {
     name: agentForm.name,
     emoji: agentForm.emoji || '🖥️',
     category: agentForm.category,
     description: agentForm.description,
-    focus: agentForm.focusTarget ? { target: agentForm.focusTarget, match: agentForm.focusMatch } : undefined,
-    captureWindowTitles: agentForm.windowTitles.split(/[,，]/).map((s) => s.trim()).filter(Boolean),
+    app,
+    focus: app.name ? { target: app.name, match: 'name' } : undefined,
     launchPath: agentForm.launchPath.trim() || undefined,
   };
   try {
@@ -295,16 +383,8 @@ async function saveAgent() {
     else await api.createAgent(payload);
     showAgentModal.value = false;
     showEditModal.value = false;
-    Object.assign(agentForm, { name: '', emoji: '🖥️', category: '', description: '', focusTarget: '', focusMatch: 'name', windowTitles: '', launchPath: '' });
+    Object.assign(agentForm, { name: '', emoji: '🖥️', category: '', description: '', bundleId: '', appName: '', appPath: '', launchPath: '' });
     await loadAgents();
-  } catch (err: any) { notify(err.message); }
-}
-
-async function launchSelected() {
-  if (!selectedId.value) return;
-  try {
-    const result = await api.launchAgent(selectedId.value);
-    notify(result.detail || (result.ok ? '已请求启动应用' : '启动失败'));
   } catch (err: any) { notify(err.message); }
 }
 
@@ -406,6 +486,7 @@ async function toggleControl() {
 
 let unsubscribeEvents: (() => void) | null = null;
 let screenshotTimer: number | null = null;
+let appStatusTimer: number | null = null;
 
 onMounted(async () => {
   const electronAPI = (window as any).electronAPI;
@@ -413,6 +494,7 @@ onMounted(async () => {
   await loadConfig();
   await loadAgents();
   await loadAgentData();
+  await loadAppStatus();
   await loadDesktop();
   unsubscribeEvents = connectEvents((event) => {
     // 运行态按 Agent 维护，切换 Agent 时不会被其它 Agent 的事件污染
@@ -430,16 +512,20 @@ onMounted(async () => {
     }
   }, () => { void loadAgents(); });
   screenshotTimer = window.setInterval(() => {
-    if ((activeTab.value === 'chat' || activeTab.value === 'desktop') && capabilities.value?.available) {
+    if (appCanPreview.value && (activeTab.value === 'chat' || activeTab.value === 'desktop') && capabilities.value?.available) {
       void api.screenshot(config.value?.maxImageEdge || 1600, selectedId.value)
         .then((data) => { if (data.ok) frame.value = data.frame; })
         .catch(() => {});
     }
   }, 3000);
+  appStatusTimer = window.setInterval(() => {
+    if (selectedId.value && !appBusy.value) void loadAppStatus();
+  }, 5000);
 });
 
 onUnmounted(() => {
   unsubscribeEvents?.();
   if (screenshotTimer) clearInterval(screenshotTimer);
+  if (appStatusTimer) clearInterval(appStatusTimer);
 });
 </script>
