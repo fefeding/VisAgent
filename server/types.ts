@@ -116,6 +116,14 @@ export interface AppStatus {
   message: string;
 }
 
+/** 系统中已安装的应用（供 Agent 配置时选择） */
+export interface InstalledApp {
+  name: string;
+  /** macOS bundle id（可得时） */
+  bundleId?: string;
+  path: string;
+}
+
 /** 系统中可枚举的运行中应用（供 UI 选择身份） */
 export interface RunningApp {
   pid: number;

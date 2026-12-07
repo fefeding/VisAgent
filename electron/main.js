@@ -110,6 +110,27 @@ function setupAppIPC() {
     port: embeddedPort,
     version: app.getVersion(),
   }));
+
+  // Agent 配置：弹出系统文件选择器选择应用 / 可执行文件
+  ipcMain.handle('dialog:pickExecutable', async () => {
+    const win = BrowserWindow.getFocusedWindow();
+    if (!win || win.isDestroyed()) return null;
+    const properties = ['openFile', 'showHiddenFiles'];
+    // macOS 的 .app 在 NSOpenPanel 中是包目录，必须允许选目录
+    if (process.platform === 'darwin') properties.push('openDirectory');
+    const filters = process.platform === 'darwin'
+      ? [{ name: '应用程序 / 可执行文件', extensions: ['app', 'sh', 'command', '*'] }]
+      : process.platform === 'win32'
+        ? [{ name: '可执行文件', extensions: ['exe', 'bat', 'cmd', 'lnk', '*'] }]
+        : [{ name: '所有文件', extensions: ['*'] }];
+    const result = await dialog.showOpenDialog(win, {
+      title: '选择应用程序',
+      properties,
+      filters,
+    });
+    if (result.canceled || !result.filePaths?.length) return null;
+    return result.filePaths[0];
+  });
 }
 
 function createWindow(target) {

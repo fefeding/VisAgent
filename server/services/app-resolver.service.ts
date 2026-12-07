@@ -10,7 +10,10 @@
  * - 缓存只保留会话状态，进程重启或窗口消失会重新解析。
  */
 import { execFile } from 'child_process';
-import type { AppAgent, AppIdentity, AppSession, AppStatus, AppWindow, CaptureRegion, RunningApp } from '../types';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import type { AppAgent, AppIdentity, AppSession, AppStatus, AppWindow, CaptureRegion, InstalledApp, RunningApp } from '../types';
 import { desktopService } from './desktop.service';
 
 function run(command: string, args: string[], timeout = 6000): Promise<{ ok: boolean; stdout: string; stderr: string }> {
@@ -54,20 +57,32 @@ function norm(value: string): string {
   return String(value || '').toLowerCase().replace(/\/+$/, '').trim();
 }
 
-function identityMatches(app: RunningApp, identity: AppIdentity): boolean {
-  if (identity.bundleId && norm(app.bundleId) !== norm(identity.bundleId)) return false;
+/**
+ * 严格身份匹配：path / bundleId 是强身份，必须精确；name 只能是兜底且必须相互包含。
+ * 返回匹配强度（数字越大越精确），0 表示不匹配。
+ */
+export function matchIdentity(app: RunningApp, identity: AppIdentity): number {
   if (identity.path) {
-    const appPath = norm(app.path);
-    const want = norm(identity.path);
-    if (appPath !== want && !appPath.startsWith(want + '/') && !want.includes('/' + appPath.split('/').pop()!)) return false;
+    const p = norm(app.path);
+    const w = norm(identity.path);
+    // .app 包路径必须与运行进程的可执行包路径一致（允许包内子路径）
+    if (p && (p === w || p.startsWith(w + '/'))) return 100;
+    // 路径已给出时不接受其它弱匹配，避免同名/同 bundle 的其它应用误命中
+    return 0;
+  }
+  if (identity.bundleId) {
+    // bundleId 必须精确相等；空 bundleId（helper 进程）不能匹配
+    return norm(app.bundleId) && norm(app.bundleId) === norm(identity.bundleId) ? 80 : 0;
   }
   if (identity.name) {
-    const name = norm(identity.name);
-    const appName = norm(app.name);
-    const bundle = norm(app.bundleId).split('.').pop() || '';
-    if (appName !== name && !appName.includes(name) && !name.includes(appName) && bundle !== name) return false;
+    const n = norm(identity.name);
+    const a = norm(app.name);
+    if (!a || !n) return 0;
+    if (a === n) return 60;
+    // 仅在较长串包含较短串、且较短串足够具体时接受（避免「微信」命中「微信开发者工具」）
+    if ((a.includes(n) || n.includes(a)) && Math.min(a.length, n.length) >= 4) return 40;
   }
-  return !!(identity.bundleId || identity.path || identity.name);
+  return 0;
 }
 
 function bbox(windows: AppWindow[], screen: { width: number; height: number }): CaptureRegion | null {
@@ -105,46 +120,35 @@ async function macApps(): Promise<RunningApp[]> {
   return safeJson<RunningApp[]>(res.stdout || res.stderr, []);
 }
 
-/** macOS: System Events 按 pid 对应的应用进程取窗口 bounds（需要辅助功能权限，VisAgent 已依赖） */
+/**
+ * macOS: CoreGraphics 按 PID 取窗口（只需屏幕录制权限，截图本来就需要）。
+ * 不依赖 System Events 的辅助功能权限，窗口标题是小程序名也能正确归属。
+ */
 async function macWindows(pid: number): Promise<AppWindow[]> {
-  const apps = await macApps();
-  const app = apps.find((a) => a.pid === pid);
-  if (!app) return [];
-  const esc = (v: string) => String(v || '').replace(/["\\]/g, '');
-  const selector = app.bundleId
-    ? `bundle identifier is "${esc(app.bundleId)}"`
-    : `unix id is ${pid}`;
   const script = [
-    'tell application "System Events"',
-    `  set p to first application process whose ${selector}`,
-    '  set out to ""',
-    '  repeat with w in windows of p',
-    '    set r to position of w',
-    '    set s to size of w',
-    '    set out to out & (name of w) & "|" & (item 1 of r) & "|" & (item 2 of r) & "|" & (item 1 of s) & "|" & (item 2 of s) & linefeed',
-    '  end repeat',
-    '  return out',
-    'end tell',
+    'ObjC.import("CoreGraphics");',
+    'var list = $.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly, $.kCGNullWindowID);',
+    'var n = $.CFArrayGetCount(list);',
+    'var out = [];',
+    'for (var i = 0; i < n; i++) {',
+    '  var d = ObjC.castRefToObject($.CFArrayGetValueAtIndex(list, i));',
+    '  var owner = Number(ObjC.unwrap(d.objectForKey("kCGWindowOwnerPID"))) || 0;',
+    '  if (owner !== ' + pid + ') continue;',
+    '  var layer = Number(ObjC.unwrap(d.objectForKey("kCGWindowLayer"))) || 0;',
+    '  if (layer !== 0) continue;',
+    '  var b = d.objectForKey("kCGWindowBounds");',
+    '  var title = String(ObjC.unwrap(d.objectForKey("kCGWindowName")) || "");',
+    '  out.push({ title: title,',
+    '    left: Number(ObjC.unwrap(b.objectForKey("X"))) || 0,',
+    '    top: Number(ObjC.unwrap(b.objectForKey("Y"))) || 0,',
+    '    width: Number(ObjC.unwrap(b.objectForKey("Width"))) || 0,',
+    '    height: Number(ObjC.unwrap(b.objectForKey("Height"))) || 0 });',
+    '}',
+    'console.log(JSON.stringify(out));',
   ].join('\n');
-  const res = await run('osascript', ['-e', script]);
-  if (!res.ok || !res.stdout.trim()) {
-    // 权限不可用时的兜底：用 nut-js 窗口列表按应用名过滤（退化方案，不精确）
-    const key = String(app.name || '').toLowerCase();
-    return (await desktopService.listWindows())
-      .filter((w) => key && (w.title || '').toLowerCase().includes(key))
-      .map((w) => ({ title: w.title, left: w.left, top: w.top, width: w.width, height: w.height }));
-  }
-  const out: AppWindow[] = [];
-  for (const line of res.stdout.split(/\r?\n/)) {
-    const parts = line.split('|');
-    if (parts.length < 5) continue;
-    out.push({
-      title: parts[0].trim(),
-      left: Number(parts[1]) || 0, top: Number(parts[2]) || 0,
-      width: Number(parts[3]) || 0, height: Number(parts[4]) || 0,
-    });
-  }
-  return out;
+  const res = await run('osascript', ['-l', 'JavaScript', '-e', script]);
+  const rows = safeJson<AppWindow[]>(res.stdout || res.stderr, []);
+  return Array.isArray(rows) ? rows.filter((w) => w.width >= 120 && w.height >= 100) : [];
 }
 
 /** Windows: Get-Process 列应用；EnumWindows + GetWindowRect 取该 pid 的窗口 */
@@ -225,10 +229,156 @@ async function linuxWindows(pid: number): Promise<AppWindow[]> {
   return out;
 }
 
+/** 用 NSBundle 批量读取本地化显示名 + bundle id（一次 osascript，避免逐个 plutil） */
+async function macAppMetadata(paths: string[]): Promise<Array<{ name: string; bundleId: string }>> {
+  if (!paths.length) return [];
+  const script = [
+    'ObjC.import("Foundation");',
+    'var paths = ' + JSON.stringify(paths) + ';',
+    'var out = [];',
+    'for (var i = 0; i < paths.length; i++) {',
+    '  var b = $.NSBundle.bundleWithPath(paths[i]);',
+    '  var n = "", id = "";',
+    '  try {',
+    '    n = ObjC.unwrap(b.objectForInfoDictionaryKey("CFBundleDisplayName")) || ObjC.unwrap(b.objectForInfoDictionaryKey("CFBundleName")) || "";',
+    '    id = ObjC.unwrap(b.objectForInfoDictionaryKey("CFBundleIdentifier")) || "";',
+    '  } catch (e) {}',
+    '  out.push({ name: String(n), bundleId: String(id) });',
+    '}',
+    'console.log(JSON.stringify(out));',
+  ].join('\n');
+  const res = await run('osascript', ['-l', 'JavaScript', '-e', script], 15000);
+  const rows = safeJson<Array<{ name: string; bundleId: string }>>(res.stdout || res.stderr, []);
+  return Array.isArray(rows) ? rows : [];
+}
+
+/** 读取 .app 在各语言 .lproj 下的显示名（窗口标题可能用英文别名） */
+async function macAppAllNames(appPath: string): Promise<string[]> {
+  const names = new Set<string>();
+  const info = path.join(appPath, 'Contents', 'Info.plist');
+  for (const key of ['CFBundleDisplayName', 'CFBundleName']) {
+    const res = await run('plutil', ['-extract', key, 'raw', '-o', '-', info], 2000);
+    if (res.ok && res.stdout.trim()) names.add(res.stdout.trim());
+  }
+  const resDir = path.join(appPath, 'Contents', 'Resources');
+  try {
+    const entries = await fs.promises.readdir(resDir);
+    for (const entry of entries.filter((e) => /\.lproj$/i.test(e)).slice(0, 12)) {
+      const strings = path.join(resDir, entry, 'InfoPlist.strings');
+      if (!fs.existsSync(strings)) continue;
+      const res = await run('plutil', ['-extract', 'CFBundleDisplayName', 'raw', '-o', '-', strings], 2000);
+      if (res.ok && res.stdout.trim()) names.add(res.stdout.trim());
+    }
+  } catch { /* ignore */ }
+  return [...names];
+}
+
+/** macOS: 扫描常见 Applications 目录，使用本地化应用名 */
+async function macInstalledApps(): Promise<InstalledApp[]> {
+  const roots = ['/Applications', '/System/Applications', path.join(os.homedir(), 'Applications')];
+  const seen = new Set<string>();
+  const apps: InstalledApp[] = [];
+  for (const root of roots) {
+    let entries: string[] = [];
+    try { entries = await fs.promises.readdir(root); } catch { continue; }
+    for (const entry of entries) {
+      if (!/\.app$/i.test(entry)) continue;
+      const appPath = path.join(root, entry);
+      const key = appPath.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      apps.push({ name: entry.replace(/\.app$/i, ''), path: appPath });
+    }
+  }
+  const meta = await macAppMetadata(apps.map((a) => a.path));
+  apps.forEach((a, i) => {
+    if (meta[i]?.name) a.name = meta[i].name;
+    if (meta[i]?.bundleId) a.bundleId = meta[i].bundleId;
+  });
+  return apps.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+}
+
+/** Windows: 注册表卸载项 */
+async function winInstalledApps(): Promise<InstalledApp[]> {
+  const keys = [
+    'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',
+    'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',
+    'HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',
+  ].map((k) => `'${k}'`).join(',');
+  const script = [
+    `$keys = @(${keys})`,
+    '$items = Get-ItemProperty $keys -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -and ($_.DisplayIcon -or $_.InstallLocation) }',
+    '$items | Select-Object DisplayName,DisplayIcon,InstallLocation | ConvertTo-Json -Compress',
+  ].join('; ');
+  const res = await run('powershell', ['-NoProfile', '-Command', script], 10000);
+  const rows = safeJson<any>(res.stdout, []);
+  const list = Array.isArray(rows) ? rows : [rows];
+  const seen = new Set<string>();
+  const apps: InstalledApp[] = [];
+  for (const r of list) {
+    if (!r?.DisplayName) continue;
+    const icon = String(r.DisplayIcon || '').split(',')[0].replace(/^"|"$/g, '').trim();
+    const install = String(r.InstallLocation || '').replace(/^"|"$/g, '').trim();
+    const exe = icon && /\.(exe|bat|cmd)$/i.test(icon) ? icon : '';
+    const target = exe || install;
+    if (!target) continue;
+    const key = target.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    apps.push({ name: String(r.DisplayName), path: target });
+  }
+  return apps.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+}
+
+/** Linux: freedesktop .desktop 文件 */
+async function linuxInstalledApps(): Promise<InstalledApp[]> {
+  const dirs = ['/usr/share/applications', path.join(os.homedir(), '.local/share/applications')];
+  const seen = new Set<string>();
+  const apps: InstalledApp[] = [];
+  for (const dir of dirs) {
+    let entries: string[] = [];
+    try { entries = await fs.promises.readdir(dir); } catch { continue; }
+    for (const entry of entries) {
+      if (!entry.endsWith('.desktop')) continue;
+      let text = '';
+      try { text = await fs.promises.readFile(path.join(dir, entry), 'utf8'); } catch { continue; }
+      const field = (key: string) => text.split(/\r?\n/).find((l) => l.startsWith(key + '='))?.slice(key.length + 1).trim() || '';
+      const name = field('Name');
+      const execLine = field('Exec');
+      if (!name || !execLine) continue;
+      const exe = execLine.split(/\s+/)[0].replace(/^["']|["']$/g, '');
+      if (!exe || seen.has(exe.toLowerCase())) continue;
+      seen.add(exe.toLowerCase());
+      apps.push({ name, path: exe });
+    }
+  }
+  return apps.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+}
+
 export class AppResolver {
   private readonly sessions = new Map<string, AppSession>();
   private readonly windowCache = new Map<number, { at: number; windows: AppWindow[] }>();
   private appsCache: { at: number; apps: RunningApp[] } = { at: 0, apps: [] };
+
+  /** 已安装应用列表（Agent 配置用） */
+  async listInstalledApps(): Promise<InstalledApp[]> {
+    return process.platform === 'darwin' ? macInstalledApps()
+      : process.platform === 'win32' ? winInstalledApps() : linuxInstalledApps();
+  }
+
+  /** 从用户选中的可执行文件路径推导身份 */
+  async identityFromPath(target: string): Promise<InstalledApp> {
+    const clean = String(target || '').trim();
+    const name = path.basename(clean).replace(/\.(app|exe|bat|cmd|desktop)$/i, '') || clean;
+    let localName = name;
+    let bundleId = '';
+    if (process.platform === 'darwin' && /\.app$/i.test(clean)) {
+      const meta = await macAppMetadata([clean]);
+      if (meta[0]?.name) localName = meta[0].name;
+      bundleId = meta[0]?.bundleId || '';
+    }
+    return { name: localName, bundleId: bundleId || undefined, path: clean };
+  }
 
   async listApps(): Promise<RunningApp[]> {
     const now = Date.now();
@@ -251,31 +401,21 @@ export class AppResolver {
   private async findApp(identity: AppIdentity): Promise<RunningApp | null> {
     const apps = await this.listApps();
     const scored = apps
-      .map((app) => ({ app, score: this.score(app, identity) }))
+      .map((app) => ({ app, score: matchIdentity(app, identity) }))
       .filter((entry) => entry.score > 0)
       .sort((a, b) => b.score - a.score);
     if (!scored.length) return null;
-    // 有多个候选时，选窗口最多的那个（通常是主实例）
-    for (const entry of scored) {
+    // 只接受最高匹配强度的候选；同强度时优先有窗口的实例
+    const best = scored[0].score;
+    const top = scored.filter((entry) => entry.score === best);
+    for (const entry of top) {
       const windows = await this.windowsOf(entry.app.pid);
-      if (windows.length) { entry.app.windowTitles = windows.map((w) => w.title).filter(Boolean); return entry.app; }
+      if (windows.length) {
+        entry.app.windowTitles = windows.map((w) => w.title).filter(Boolean);
+        return entry.app;
+      }
     }
-    return scored[0].app;
-  }
-
-  private score(app: RunningApp, identity: AppIdentity): number {
-    let score = 0;
-    if (identity.bundleId && norm(app.bundleId) === norm(identity.bundleId)) score += 100;
-    if (identity.path) {
-      const p = norm(app.path); const w = norm(identity.path);
-      if (p === w || p.startsWith(w + '/') || w.includes('/' + p.split('/').pop())) score += 50;
-    }
-    if (identity.name) {
-      const n = norm(identity.name); const a = norm(app.name);
-      const bundle = norm(app.bundleId).split('.').pop() || '';
-      if (a === n || a.includes(n) || n.includes(a) || bundle === n) score += 20;
-    }
-    return score;
+    return top[0].app;
   }
 
   private async buildSession(agent: AppAgent, app: RunningApp, launchedByUs: boolean): Promise<AppSession> {
@@ -303,7 +443,7 @@ export class AppResolver {
     const cached = this.sessions.get(agent.id);
     if (cached) {
       const apps = await this.listApps();
-      const alive = apps.find((a) => a.pid === cached.pid && this.score(a, identity) > 0);
+      const alive = apps.find((a) => a.pid === cached.pid && matchIdentity(a, identity) > 0);
       if (alive) {
         const windows = await this.windowsOf(alive.pid);
         cached.windows = windows;
@@ -323,7 +463,8 @@ export class AppResolver {
         for (let i = 0; i < 18; i++) {
           await sleep(400);
           const session = await this.resolve(agent);
-          if (session) {
+          // 必须等到窗口真正出现再建会话，否则预览会先截一张全屏图
+          if (session && session.windows.length) {
             session.launchedByUs = true;
             session.since = Date.now();
             this.sessions.set(agent.id, session);

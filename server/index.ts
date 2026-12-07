@@ -101,6 +101,18 @@ export function createApp(): express.Express {
     res.json({ ok: true, apps: await appResolver.listApps() });
   }));
 
+  /** 已安装应用（Agent 配置用稳定身份） */
+  app.get('/api/desktop/installed-apps', asyncRoute(async (_req, res) => {
+    res.json({ ok: true, apps: await appResolver.listInstalledApps() });
+  }));
+
+  /** 从路径解析应用身份（原生文件选择器选中后调用） */
+  app.post('/api/desktop/app-identity', asyncRoute(async (req, res) => {
+    const target = String(req.body?.path || '').trim();
+    if (!target) { res.status(400).json({ ok: false, error: '缺少应用路径' }); return; }
+    res.json({ ok: true, app: await appResolver.identityFromPath(target) });
+  }));
+
   /** 当前 Agent 指向的应用会话状态 */
   app.get('/api/agents/:id/app', asyncRoute(async (req, res) => {
     const agent = agentRegistry.get(String(req.params.id));

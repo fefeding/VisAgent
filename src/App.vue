@@ -113,17 +113,26 @@
           <input v-model="agentForm.description" placeholder="这个应用用来做什么" />
         </div>
         <div class="field">
-          <label>目标应用（从已运行应用选择）</label>
-          <div class="picker">
-            <select :value="selectedRunningPid" @change="pickRunningApp(($event.target as HTMLSelectElement).value)">
-              <option value="">— 选择运行中的应用 —</option>
-              <option v-for="app in runningApps" :key="app.pid" :value="app.pid">
-                {{ app.name }}{{ app.bundleId ? ` · ${app.bundleId}` : '' }}（PID {{ app.pid }}）
+          <label>目标应用</label>
+          <input v-model="appSearch" placeholder="搜索已安装 / 运行中的应用…" style="margin-bottom: 6px" />
+          <select :value="selectedAppKey" @change="pickApp(($event.target as HTMLSelectElement).value)" style="width: 100%">
+            <option value="">— 选择应用 —</option>
+            <optgroup label="已安装">
+              <option v-for="app in filteredInstalledApps" :key="'i:' + app.path" :value="'i:' + app.path">
+                {{ app.name }}{{ app.bundleId ? ` · ${app.bundleId}` : '' }}
               </option>
-            </select>
-            <button class="btn small" @click="loadRunningApps">刷新</button>
+            </optgroup>
+            <optgroup label="运行中">
+              <option v-for="app in filteredRunningApps" :key="'r:' + (app.path || app.pid)" :value="'r:' + (app.path || app.pid)">
+                {{ app.name }}（PID {{ app.pid }}）
+              </option>
+            </optgroup>
+          </select>
+          <div class="picker" style="margin-top: 6px">
+            <button class="btn small" @click="loadAppChoices">刷新列表</button>
+            <button class="btn small" @click="browseExecutable">浏览可执行文件…</button>
           </div>
-          <div class="field-hint">选择后自动填入应用身份（bundle id / 名称 / 路径）。Agent 会稳定指向该应用，截图范围按其进程归属的所有窗口计算。</div>
+          <div class="field-hint">选择后自动填入应用身份与启动路径；「浏览」在桌面客户端会打开系统文件选择器（浏览器模式请直接填写下方路径）。</div>
         </div>
         <div class="field">
           <label>应用身份（bundle id / 名称 / 路径，至少一项）</label>
@@ -167,7 +176,9 @@ const controlled = ref(false);
 const appStatus = ref<any>(null);
 const appBusy = ref(false);
 const runningApps = ref<any[]>([]);
-const selectedRunningPid = ref('');
+const installedApps = ref<any[]>([]);
+const appSearch = ref('');
+const selectedAppKey = ref('');
 const messages = ref<any[]>([]);
 const tasks = ref<any[]>([]);
 const memory = ref<any>({ workflows: [], facts: [] });
@@ -307,23 +318,64 @@ async function unbindApp() {
   finally { appBusy.value = false; }
 }
 
-async function loadRunningApps() {
+const filteredInstalledApps = computed(() => {
+  const q = appSearch.value.trim().toLowerCase();
+  return installedApps.value
+    .filter((a) => !q || a.name.toLowerCase().includes(q) || (a.bundleId || '').toLowerCase().includes(q) || (a.path || '').toLowerCase().includes(q))
+    .slice(0, 120);
+});
+const filteredRunningApps = computed(() => {
+  const q = appSearch.value.trim().toLowerCase();
+  return runningApps.value
+    .filter((a) => !q || a.name.toLowerCase().includes(q) || (a.bundleId || '').toLowerCase().includes(q) || String(a.pid).includes(q))
+    .slice(0, 80);
+});
+
+async function loadAppChoices() {
   try {
-    const data = await api.runningApps();
-    runningApps.value = data.apps || [];
-    if (!runningApps.value.some((app) => String(app.pid) === String(selectedRunningPid.value))) selectedRunningPid.value = '';
+    const [installed, running] = await Promise.all([api.installedApps(), api.runningApps()]);
+    installedApps.value = installed.apps || [];
+    runningApps.value = running.apps || [];
   } catch (err: any) { notify(err.message); }
 }
 
-function pickRunningApp(pid: string) {
-  selectedRunningPid.value = pid;
-  const app = runningApps.value.find((a) => String(a.pid) === pid);
-  if (!app) return;
+function fillAppIdentity(app: { name?: string; bundleId?: string; path?: string }) {
   agentForm.bundleId = app.bundleId || '';
   agentForm.appName = app.name || '';
   agentForm.appPath = app.path || '';
-  if (!agentForm.name.trim()) agentForm.name = app.name;
+  if (!agentForm.name.trim() && app.name) agentForm.name = app.name;
   if (!agentForm.launchPath.trim() && app.path) agentForm.launchPath = app.path;
+}
+
+function pickApp(key: string) {
+  selectedAppKey.value = key;
+  if (!key) return;
+  if (key.startsWith('i:')) {
+    const app = installedApps.value.find((a) => a.path === key.slice(2));
+    if (app) fillAppIdentity(app);
+  } else if (key.startsWith('r:')) {
+    const value = key.slice(2);
+    const app = runningApps.value.find((a) => String(a.path || a.pid) === value);
+    if (app) fillAppIdentity(app);
+  }
+}
+
+async function browseExecutable() {
+  const electronAPI = (window as any).electronAPI;
+  if (!electronAPI?.isElectron) {
+    notify('浏览器模式无法调用系统文件选择器，请直接填写下方路径；桌面客户端可点此按钮浏览。');
+    return;
+  }
+  try {
+    const picked = await electronAPI.pickExecutable();
+    if (!picked) return;
+    const result = await api.appIdentityFromPath(picked);
+    if (result.ok) {
+      fillAppIdentity(result.app);
+      selectedAppKey.value = '';
+      notify(`已选择 ${result.app.name}`);
+    }
+  } catch (err: any) { notify(err.message); }
 }
 
 async function checkPermissions() {
@@ -335,8 +387,8 @@ async function checkPermissions() {
 
 function openCreateModal() {
   Object.assign(agentForm, { name: '', emoji: '🖥️', category: '', description: '', bundleId: '', appName: '', appPath: '', launchPath: '' });
-  selectedRunningPid.value = '';
-  void loadRunningApps();
+  selectedAppKey.value = '';
+  void loadAppChoices();
   showAgentModal.value = true;
 }
 
@@ -344,8 +396,8 @@ function editAgentById(id: string) {
   const agent = agents.value.find((a) => a.id === id);
   if (!agent) return;
   selectedId.value = id;
-  selectedRunningPid.value = '';
-  void loadRunningApps();
+  selectedAppKey.value = '';
+  void loadAppChoices();
   Object.assign(agentForm, {
     name: agent.name || '',
     emoji: agent.emoji || '🖥️',

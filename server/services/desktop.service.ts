@@ -562,26 +562,15 @@ export class DesktopService {
     const target = String(pathOrCommand || '').trim();
     if (!target) return { ok: false, detail: '未配置启动路径' };
     return this.mutex.run(async () => {
-      try {
-        const { spawn } = require('child_process') as typeof import('child_process');
-        if (process.platform === 'darwin') {
-          // open 接受 .app 包路径 / 应用名 / 文件路径
-          const child = spawn('open', [target], { detached: true, stdio: 'ignore' });
-          child.on('error', () => {});
-          child.unref();
-        } else if (process.platform === 'win32') {
-          const child = spawn('cmd', ['/c', 'start', '', target], { detached: true, stdio: 'ignore', shell: false });
-          child.on('error', () => {});
-          child.unref();
-        } else {
-          const child = spawn('xdg-open', [target], { detached: true, stdio: 'ignore' });
-          child.on('error', () => {});
-          child.unref();
-        }
-        return { ok: true, detail: `已请求启动：${target}` };
-      } catch (err: any) {
-        return { ok: false, detail: `启动失败：${err?.message || String(err)}` };
-      }
+      // 等待启动命令退出，才能如实反映「路径不存在 / 无权限」等失败
+      const result = process.platform === 'darwin'
+        ? await runCommand('open', [target])
+        : process.platform === 'win32'
+          ? await runCommand('cmd', ['/c', 'start', '', target])
+          : await runCommand('xdg-open', [target]);
+      return result.ok
+        ? { ok: true, detail: `已请求启动：${target}` }
+        : { ok: false, detail: `启动失败：${(result.stderr || result.stdout).trim().slice(0, 200) || '命令执行失败'}` };
     });
   }
 

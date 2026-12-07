@@ -15,6 +15,8 @@ function onControlExit(callback) {
 contextBridge.exposeInMainWorld('electronAPI', {
   isElectron: true,
   getInfo: () => ipcRenderer.invoke('app:info'),
+  /** 弹出系统文件选择器；返回可执行文件/ .app 路径，取消返回 null */
+  pickExecutable: () => ipcRenderer.invoke('dialog:pickExecutable'),
   beginControl: () => ipcRenderer.invoke('control:begin'),
   endControl: (notifyRenderer = true) => ipcRenderer.invoke('control:end', notifyRenderer),
   onControlExit,
